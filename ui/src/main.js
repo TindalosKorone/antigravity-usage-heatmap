@@ -2562,7 +2562,7 @@ function bindEvents() {
 }
 
 // ---------------- MCP App Bootstrap ----------------
-const app = new App({ name: 'Antigravity 用量热力图', version: '1.0.1' }, {});
+const app = new App({ name: 'Antigravity 用量热力图', version: '1.1.0' }, {});
 
 // Register all handlers BEFORE app.connect() so no notification is missed
 app.ontoolinput = ({ arguments: args } = {}) => {

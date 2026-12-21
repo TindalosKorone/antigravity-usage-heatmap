@@ -2,7 +2,7 @@
   "name": "usage-heatmap",
   "displayName": "Usage Heatmap",
   "description": "Read local Antigravity usage logs to track 5-hour and weekly subscription quota percentages with an interactive GitHub-style activity heatmap.",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "author": "TindalosKorone",
   "homepage": "https://github.com/TindalosKorone/antigravity-usage-heatmap",
   "repository": "https://github.com/TindalosKorone/antigravity-usage-heatmap",
