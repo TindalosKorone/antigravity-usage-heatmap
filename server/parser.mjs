@@ -12,6 +12,7 @@ const SKIP_TYPE_BUFS = [
 ];
 const KEY_IN_BUF = Buffer.from('"input_tokens"');
 const KEY_OUT_BUF = Buffer.from('"output_tokens"');
+const KEY_MODEL_BUF = Buffer.from('"model"');
 
 const RE_IN = /"input_tokens"\s*:\s*(\d+)(?=\s*[,}])/;
 const RE_CA = /"cache_read_tokens"\s*:\s*(\d+)(?=\s*[,}])/;
@@ -22,7 +23,7 @@ const RE_TYPE = /"type"\s*:\s*"([^"]+)"/;
 
 const RECENT_CACHE_TTL_MS = 5000;
 const CHUNK_SIZE = 512 * 1024;
-const HEADER_PREFIX_BYTES = 640;
+const HEADER_PREFIX_BYTES = 1024;
 const MAX_FALLBACK_LINE_BYTES = 4 * 1024 * 1024;
 const COLD_AGE_MS = 8 * 24 * 60 * 60 * 1000;
 const COLD_BUCKET_MS = 5 * 60 * 1000;
@@ -201,7 +202,7 @@ function processLine(lineBuf, totalLineLen, hasNewline, lastByte, isOversizedHea
     return true;
   }
 
-  // Fast extract from header metadata slice (<= 640 bytes)
+  // Fast extract from header metadata slice (<= 1024 bytes)
   const metaBuf = lineBuf.subarray(0, Math.min(lineBuf.length, HEADER_PREFIX_BYTES));
   const hasIn = metaBuf.indexOf(KEY_IN_BUF) !== -1;
   const hasOut = hasIn || metaBuf.indexOf(KEY_OUT_BUF) !== -1;
@@ -219,7 +220,7 @@ function processLine(lineBuf, totalLineLen, hasNewline, lastByte, isOversizedHea
       !isOversizedHead &&
       ((s.includes('"cache_read_tokens"') && !mCa) ||
         (s.includes('"model"') && !mModel) ||
-        (!mModel && (!mType || mType[1] !== 'CHECKPOINT')));
+        (!mModel && (!mType || mType[1] !== 'CHECKPOINT') && lineBuf.indexOf(KEY_MODEL_BUF) !== -1));
 
     const completeInMeta =
       !needsFallback && mTs && (mIn || mOut) && (totalLineLen <= HEADER_PREFIX_BYTES || (mIn && mOut));
@@ -548,6 +549,29 @@ function readConversationMetadata(antigravityDir) {
   }
 }
 
+function buildDirTagMap(antigravityDirs) {
+  const dirToTag = new Map();
+  const baseCounts = new Map();
+  const usedTags = new Set();
+  const orderedTags = [];
+  for (let i = 0; i < antigravityDirs.length; i += 1) {
+    const dir = antigravityDirs[i];
+    const rawBase = path.basename(dir).replace(/[\x00-\x1f]/g, '').trim() || 'antigravity';
+    const count = (baseCounts.get(rawBase) || 0) + 1;
+    baseCounts.set(rawBase, count);
+    let tag = count === 1 ? rawBase : `${rawBase}#${count}`;
+    let suffix = count;
+    while (usedTags.has(tag)) {
+      suffix += 1;
+      tag = `${rawBase}#${suffix}`;
+    }
+    usedTags.add(tag);
+    dirToTag.set(dir, tag);
+    orderedTags.push(tag);
+  }
+  return { dirToTag, orderedTags };
+}
+
 function initScanContext(dataDir, options = {}) {
   const startedAt = Date.now();
   const resolvedDataDir = path.resolve(dataDir);
@@ -575,6 +599,8 @@ function initScanContext(dataDir, options = {}) {
         version: mem.version,
         models: mem.models,
         conversations: mem.conversations,
+        convDirTags: mem.convDirTags || {},
+        detectedDirs: mem.detectedDirs || [],
         metadata: mem.metadata,
         scan: {
           filesScanned: mem.filesScanned,
@@ -623,6 +649,13 @@ function initScanContext(dataDir, options = {}) {
     }
   }
 
+  const { dirToTag, orderedTags } = buildDirTagMap(antigravityDirs);
+  const dirStats = new Map();
+  for (let i = 0; i < orderedTags.length; i += 1) {
+    const tag = orderedTags[i];
+    dirStats.set(tag, { tag, fileCount: 0, eventCount: 0 });
+  }
+
   return {
     hit: null,
     startedAt,
@@ -631,6 +664,10 @@ function initScanContext(dataDir, options = {}) {
     antigravityDirs,
     antigravityDir,
     dirsKey,
+    dirToTag,
+    orderedDirTags: orderedTags,
+    dirStats,
+    convDirTags: {},
     coldCutoffMs,
     mem,
     oldFiles: cacheStore.files || {},
@@ -684,6 +721,27 @@ function scanSingleTranscript(ctx, target) {
   if (!stat.isFile()) return;
 
   ctx.filesScanned += 1;
+  const dirTag = ctx.dirToTag.get(dir) || 'antigravity';
+  let dirStat = ctx.dirStats.get(dirTag);
+  if (!dirStat) {
+    dirStat = { tag: dirTag, fileCount: 0, eventCount: 0 };
+    ctx.dirStats.set(dirTag, dirStat);
+  }
+  dirStat.fileCount += 1;
+
+  const appendConvRecords = (recs) => {
+    ctx.conversations[convId] = ctx.conversations[convId]
+      ? ctx.conversations[convId].concat(recs)
+      : recs;
+    if (!ctx.convDirTags[convId]) {
+      ctx.convDirTags[convId] = dirTag;
+    }
+    const stepCount = countRecordSteps(recs);
+    ctx.totalEvents += stepCount;
+    ctx.storedRecords += recs.length;
+    dirStat.eventCount += stepCount;
+  };
+
   const fileCacheKey = `${dir}::${convId}`;
   const hasNewKey = Object.prototype.hasOwnProperty.call(ctx.oldFiles, fileCacheKey);
   const legacyKey =
@@ -743,11 +801,7 @@ function scanSingleTranscript(ctx, target) {
       const keepKey = legacyKey || fileCacheKey;
       ctx.nextFiles[keepKey] = cached;
       if (cached.r.length > 0) {
-        ctx.conversations[convId] = ctx.conversations[convId]
-          ? ctx.conversations[convId].concat(cached.r)
-          : cached.r;
-        ctx.totalEvents += countRecordSteps(cached.r);
-        ctx.storedRecords += cached.r.length;
+        appendConvRecords(cached.r);
       }
       return;
     }
@@ -767,11 +821,7 @@ function scanSingleTranscript(ctx, target) {
         const keepKey = legacyKey || fileCacheKey;
         ctx.nextFiles[keepKey] = cached;
         if (cached.r.length > 0) {
-          ctx.conversations[convId] = ctx.conversations[convId]
-            ? ctx.conversations[convId].concat(cached.r)
-            : cached.r;
-          ctx.totalEvents += countRecordSteps(cached.r);
-          ctx.storedRecords += cached.r.length;
+          appendConvRecords(cached.r);
         }
       }
       return;
@@ -798,11 +848,7 @@ function scanSingleTranscript(ctx, target) {
   };
 
   if (records.length > 0) {
-    ctx.conversations[convId] = ctx.conversations[convId]
-      ? ctx.conversations[convId].concat(records)
-      : records;
-    ctx.totalEvents += countRecordSteps(records);
-    ctx.storedRecords += records.length;
+    appendConvRecords(records);
   }
 }
 
@@ -894,6 +940,15 @@ function finalizeScan(ctx) {
     !ctx.mem || ctx.mem.dirsKey !== ctx.dirsKey || ctx.cacheDirty || dbChanged || ctx.forceRescan;
   const version = needBump ? nextScanVersion++ : ctx.mem.version;
 
+  const detectedDirs = ctx.orderedDirTags.map((tag) => {
+    const st = ctx.dirStats.get(tag);
+    return {
+      tag,
+      fileCount: st ? st.fileCount : 0,
+      eventCount: st ? st.eventCount : 0,
+    };
+  });
+
   if (commitOk && !commitRemapped) {
     memoryCache.set(ctx.resolvedDataDir, {
       antigravityDir: ctx.antigravityDir,
@@ -903,6 +958,8 @@ function finalizeScan(ctx) {
       models: ctx.models,
       modelToIdx: ctx.modelToIdx,
       conversations: ctx.conversations,
+      convDirTags: ctx.convDirTags,
+      detectedDirs,
       metadata,
       dbSig,
       dbAvailable,
@@ -923,6 +980,8 @@ function finalizeScan(ctx) {
     version,
     models: ctx.models,
     conversations: ctx.conversations,
+    convDirTags: ctx.convDirTags,
+    detectedDirs,
     metadata,
     scan: {
       filesScanned: ctx.filesScanned,
@@ -969,6 +1028,8 @@ export async function scanUsageDataAsync(dataDir, options = {}) {
       version: mem.version,
       models: mem.models,
       conversations: mem.conversations,
+      convDirTags: mem.convDirTags || {},
+      detectedDirs: mem.detectedDirs || [],
       metadata: mem.metadata,
       scan: {
         filesScanned: mem.filesScanned,

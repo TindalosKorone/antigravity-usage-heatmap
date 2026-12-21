@@ -62,7 +62,7 @@
             <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true">
               <path d="M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Zm7-3.25v2.992l2.028.812a.75.75 0 0 1-.557 1.392l-2.5-1A.75.75 0 0 1 7 8.25v-3.5a.75.75 0 0 1 1.5 0Z"/>
             </svg>
-            <span>额度校准</span>
+            <span>校准与设置</span>
           </button>
         </div>
       </div>
@@ -82,9 +82,17 @@
         <button type="button" class="pool-tab" data-pool="other" role="tab" aria-selected="false">
           <span class="pool-tab-head">
             <span class="pool-dot is-other" aria-hidden="true"></span>
-            <span class="pool-tab-title">其他模型池 (Claude / GPT)</span>
+            <span class="pool-tab-title">官方第三方池 (Claude)</span>
           </span>
           <span id="pool-meta-other" class="pool-tab-meta tabular">5h --% · 周 --%</span>
+        </button>
+        <button type="button" id="pool-tab-byok" class="pool-tab hidden" data-pool="byok" role="tab" aria-selected="false">
+          <span class="pool-tab-head">
+            <span class="pool-dot is-byok" aria-hidden="true"></span>
+            <span class="pool-tab-title">自接 API / BYOK</span>
+            <span id="pool-badge-byok" class="pool-review-badge hidden"></span>
+          </span>
+          <span id="pool-meta-byok" class="pool-tab-meta tabular">不计订阅 · 7日 -- Tok</span>
         </button>
         <button type="button" class="pool-tab active" data-pool="all" role="tab" aria-selected="true">
           <span class="pool-tab-head">
@@ -94,6 +102,9 @@
           <span id="pool-meta-all" class="pool-tab-meta tabular">分池显示 · 互不混算</span>
         </button>
       </section>
+
+      <!-- Dismissible Unreviewed Models Notice -->
+      <div id="unreviewed-notice" class="unreviewed-notice hidden" role="region" aria-label="未识别模型提醒"></div>
 
       <!-- Hero Quota Cards -->
       <section class="hero-grid" aria-label="额度概览">
@@ -136,10 +147,11 @@
           </div>
 
           <div id="fh-split-view" class="split-pool-rows hidden"></div>
+          <div id="fh-byok-view" class="byok-hero-view hidden"></div>
 
           <div class="sparkline-section">
             <div class="sparkline-head">
-              <span>5小时脉冲分布（30 × 10min）</span>
+              <span id="fh-spark-title">5小时脉冲分布（30 × 10min）</span>
               <span id="fh-peak-label" class="tabular">峰值 --</span>
             </div>
             <div id="fh-sparkline" class="sparkline-bars" aria-label="5小时脉冲柱状图"></div>
@@ -185,10 +197,11 @@
           </div>
 
           <div id="wk-split-view" class="split-pool-rows hidden"></div>
+          <div id="wk-byok-view" class="byok-hero-view hidden"></div>
 
           <div class="sparkline-section">
             <div class="sparkline-head">
-              <span>近 7 天每日消耗</span>
+              <span id="wk-spark-title">近 7 天每日消耗</span>
               <span id="wk-peak-label" class="tabular">峰值 --</span>
             </div>
             <div id="wk-daily-bars" class="weekly-bars" aria-label="近7天每日柱状图"></div>
@@ -307,8 +320,8 @@
         <article class="card">
           <div class="card-head">
             <div>
-              <h2 class="card-title">模型额度分布</h2>
-              <span id="models-sub" class="card-sub">按加权 QU 占比排序</span>
+              <h2 id="models-title" class="card-title">模型额度分布</h2>
+              <span id="models-sub" class="card-sub">按加权 QU 占比排序 · 点击标签可调整归属</span>
             </div>
           </div>
           <div id="models-list" class="models-list"></div>
@@ -339,108 +352,172 @@
     <!-- Floating Heatmap Tooltip -->
     <div id="tooltip" class="tooltip hidden" role="tooltip"></div>
 
+    <!-- Model Pool Reclassification Popover -->
+    <div id="pool-popover" class="pool-popover hidden" role="menu" aria-label="调整模型额度池"></div>
+
     <!-- Calibration & Settings Modal -->
     <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
       <div class="modal-panel">
         <div class="modal-head">
           <div>
-            <h2 id="modal-title" class="card-title">额度校准与设置</h2>
-            <p class="card-sub">对照 <strong>设置 &gt; Models &amp; Usage</strong>（或 <code>agy</code> CLI 的 <code>/usage</code>）中的剩余百分比即可一键反推实际额度上限</p>
+            <h2 id="modal-title" class="card-title">额度校准与来源设置</h2>
+            <p class="card-sub">校准 <strong>设置 &gt; Models &amp; Usage</strong>（或 <code>agy</code> CLI 的 <code>/usage</code>）订阅上限，或配置自接 API / BYOK 归属</p>
           </div>
           <button type="button" id="btn-close-modal" class="btn-icon" aria-label="关闭弹窗">✕</button>
         </div>
 
         <form id="settings-form" class="modal-body">
+          <div class="modal-tabs" role="tablist" aria-label="设置分组">
+            <button type="button" class="modal-tab active" data-modal-tab="quota" role="tab" aria-selected="true">额度校准与套餐</button>
+            <button type="button" class="modal-tab" data-modal-tab="routing" role="tab" aria-selected="false">
+              <span>来源与自接 API</span>
+              <span id="modal-tab-routing-badge" class="pool-review-badge hidden"></span>
+            </button>
+          </div>
+
           <div id="modal-feedback" class="modal-feedback hidden"></div>
 
-          <div class="form-row-2">
-            <div class="form-group">
-              <label for="cfg-preset" class="form-label">订阅套餐预设</label>
-              <select id="cfg-preset" class="select-input full-width">
-                <option value="free">Free / AI Plus</option>
-                <option value="pro">Google AI Pro (1x)</option>
-                <option value="ultra5x">Google AI Ultra (5x)</option>
-                <option value="ultra20x">Google AI Ultra (20x)</option>
-                <option value="auto">按历史峰值自适应</option>
-                <option value="custom">自定义上限</option>
-              </select>
-            </div>
-            <div class="form-group">
-              <label for="cfg-cal-pool" class="form-label">校准目标额度池</label>
-              <select id="cfg-cal-pool" class="select-input full-width">
-                <option value="gemini">Gemini 额度池</option>
-                <option value="other">其他模型池 (Claude / GPT)</option>
-              </select>
-            </div>
-          </div>
-          <p class="form-hint">切换套餐预设会同步更新两个池子的默认基线；下方的手动上限与剩余 % 校准仅作用于所选额度池。</p>
-
-          <div class="form-section">
-            <div class="form-section-title">一键剩余额度校准（推荐）</div>
+          <!-- Tab 1: Quota & Plan Calibration -->
+          <div id="modal-pane-quota" class="modal-pane">
             <div class="form-row-2">
               <div class="form-group">
-                <label for="cfg-obs-fh" class="form-label">5小时剩余 %</label>
-                <input id="cfg-obs-fh" type="number" min="0" max="100" step="0.1" class="text-input" placeholder="例如 72" />
-              </div>
-              <div class="form-group">
-                <label for="cfg-obs-wk" class="form-label">周额度剩余 %</label>
-                <input id="cfg-obs-wk" type="number" min="0" max="100" step="0.1" class="text-input" placeholder="例如 64" />
-              </div>
-            </div>
-            <p class="form-hint">留空则不改变对应窗口校准值；若当前窗口用量过低，后端会给出提示以防反推误差。</p>
-          </div>
-
-          <div class="form-section">
-            <div class="form-section-title">手动上限与周窗口</div>
-            <div class="form-row-2">
-              <div class="form-group">
-                <label for="cfg-limit-fh" class="form-label">5小时 QU 上限</label>
-                <input id="cfg-limit-fh" type="number" min="0.1" step="0.1" class="text-input" />
-              </div>
-              <div class="form-group">
-                <label for="cfg-limit-wk" class="form-label">周额度 QU 上限</label>
-                <input id="cfg-limit-wk" type="number" min="0.1" step="0.1" class="text-input" />
-              </div>
-            </div>
-
-            <div class="form-row-3">
-              <div class="form-group">
-                <label for="cfg-wk-mode" class="form-label">周窗口模式</label>
-                <select id="cfg-wk-mode" class="select-input full-width">
-                  <option value="rolling7d">滚动 7 天</option>
-                  <option value="fixedWeekly">固定周重置</option>
+                <label for="cfg-preset" class="form-label">订阅套餐预设</label>
+                <select id="cfg-preset" class="select-input full-width">
+                  <option value="free">Free / AI Plus</option>
+                  <option value="pro">Google AI Pro (1x)</option>
+                  <option value="ultra5x">Google AI Ultra (5x)</option>
+                  <option value="ultra20x">Google AI Ultra (20x)</option>
+                  <option value="auto">按历史峰值自适应</option>
+                  <option value="custom">自定义上限</option>
                 </select>
               </div>
-              <div class="form-group" id="group-reset-day">
-                <label for="cfg-reset-day" class="form-label">重置日</label>
-                <select id="cfg-reset-day" class="select-input full-width">
-                  <option value="0">周日</option>
-                  <option value="1">周一</option>
-                  <option value="2">周二</option>
-                  <option value="3">周三</option>
-                  <option value="4">周四</option>
-                  <option value="5">周五</option>
-                  <option value="6">周六</option>
+              <div class="form-group">
+                <label for="cfg-cal-pool" class="form-label">校准目标额度池</label>
+                <select id="cfg-cal-pool" class="select-input full-width">
+                  <option value="gemini">Gemini 额度池</option>
+                  <option value="other">官方第三方池 (Claude / GPT-OSS)</option>
                 </select>
               </div>
-              <div class="form-group" id="group-reset-hour">
-                <label for="cfg-reset-hour" class="form-label">重置小时</label>
-                <input id="cfg-reset-hour" type="number" min="0" max="23" step="1" class="text-input" />
+            </div>
+            <p class="form-hint">切换套餐预设会同步更新 Gemini 与官方第三方（原其他模型池）的默认基线；下方的手动上限与剩余 % 校准仅作用于所选额度池。</p>
+
+            <div class="form-section">
+              <div class="form-section-title">一键剩余额度校准（推荐）</div>
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label for="cfg-obs-fh" class="form-label">5小时剩余 %</label>
+                  <input id="cfg-obs-fh" type="number" min="0" max="100" step="0.1" class="text-input" placeholder="例如 72" />
+                </div>
+                <div class="form-group">
+                  <label for="cfg-obs-wk" class="form-label">周额度剩余 %</label>
+                  <input id="cfg-obs-wk" type="number" min="0" max="100" step="0.1" class="text-input" placeholder="例如 64" />
+                </div>
               </div>
+              <p class="form-hint">留空则不改变对应窗口校准值；若当前窗口用量过低，后端会给出提示以防反推误差。</p>
+            </div>
+
+            <div class="form-section">
+              <div class="form-section-title">手动上限与周窗口</div>
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label for="cfg-limit-fh" class="form-label">5小时 QU 上限</label>
+                  <input id="cfg-limit-fh" type="number" min="0.1" step="0.1" class="text-input" />
+                </div>
+                <div class="form-group">
+                  <label for="cfg-limit-wk" class="form-label">周额度 QU 上限</label>
+                  <input id="cfg-limit-wk" type="number" min="0.1" step="0.1" class="text-input" />
+                </div>
+              </div>
+
+              <div class="form-row-3">
+                <div class="form-group">
+                  <label for="cfg-wk-mode" class="form-label">周窗口模式</label>
+                  <select id="cfg-wk-mode" class="select-input full-width">
+                    <option value="rolling7d">滚动 7 天</option>
+                    <option value="fixedWeekly">固定周重置</option>
+                  </select>
+                </div>
+                <div class="form-group" id="group-reset-day">
+                  <label for="cfg-reset-day" class="form-label">重置日</label>
+                  <select id="cfg-reset-day" class="select-input full-width">
+                    <option value="0">周日</option>
+                    <option value="1">周一</option>
+                    <option value="2">周二</option>
+                    <option value="3">周三</option>
+                    <option value="4">周四</option>
+                    <option value="5">周五</option>
+                    <option value="6">周六</option>
+                  </select>
+                </div>
+                <div class="form-group" id="group-reset-hour">
+                  <label for="cfg-reset-hour" class="form-label">重置小时</label>
+                  <input id="cfg-reset-hour" type="number" min="0" max="23" step="1" class="text-input" />
+                </div>
+              </div>
+            </div>
+
+            <div class="formula-note">
+              <strong>加权 QU 计算公式：</strong>
+              <code>QU = (输入 × 1 + 缓存读取 × 0.1 + 输出 × 6) ÷ 1,000,000 × 模型权重</code>
+              <span>（1 QU ≈ 100 万等效输入 Tokens）。自接 API / BYOK 模型不计入订阅额度与校准计算；实际扣费以官方账单为准。</span>
             </div>
           </div>
 
-          <div class="formula-note">
-            <strong>加权 QU 计算公式：</strong>
-            <code>QU = (输入 × 1 + 缓存读取 × 0.1 + 输出 × 6) ÷ 1,000,000 × 模型权重</code>
-            <span>（1 QU ≈ 100 万等效输入 Tokens）。模型权重反映不同模型对订阅额度的消耗差异；实际扣费以官方账单为准。</span>
+          <!-- Tab 2: Source & BYOK Routing -->
+          <div id="modal-pane-routing" class="modal-pane hidden">
+            <div class="form-section">
+              <div class="form-section-title">快速场景预设</div>
+              <div class="preset-btn-grid" id="routing-preset-grid" role="group" aria-label="来源路由快速预设">
+                <button type="button" class="routing-preset-btn" data-routing-preset="consumer">
+                  <span class="routing-preset-name">标准订阅</span>
+                  <span class="routing-preset-desc">Gemini 与官方 Claude 计入订阅，外部网关自动隔离</span>
+                </button>
+                <button type="button" class="routing-preset-btn" data-routing-preset="team_enterprise">
+                  <span class="routing-preset-name">Team / Enterprise</span>
+                  <span class="routing-preset-desc">Claude 走按量（归入自接 API），Gemini 计入订阅</span>
+                </button>
+                <button type="button" class="routing-preset-btn" data-routing-preset="all_byok">
+                  <span class="routing-preset-name">纯 BYOK / PAYG</span>
+                  <span class="routing-preset-desc">全目录与未知模型默认归入自接 API，不计订阅</span>
+                </button>
+              </div>
+              <p id="routing-preset-hint" class="form-hint">选择预设后点击底部「保存设置」即可批量更新目录与模型路由规则。</p>
+            </div>
+
+            <div class="form-section">
+              <div class="form-section-title">未识别模型默认归属</div>
+              <div class="form-group">
+                <label for="cfg-unknown-default" class="form-label">遇到未知裸模型名时的默认池</label>
+                <select id="cfg-unknown-default" class="select-input full-width">
+                  <option value="other">官方第三方池（默认）</option>
+                  <option value="byok">自接 API / BYOK（不计订阅）</option>
+                </select>
+              </div>
+              <p class="form-hint">常见网关 URI、本地模型（Ollama/BYOM）及非官方模型家族（DeepSeek/GPT-5/Haiku 等）始终自动归入自接 API。</p>
+            </div>
+
+            <div class="form-section">
+              <div class="form-section-head">
+                <div class="form-section-title">数据目录级路由</div>
+                <span class="form-section-meta">区分桌面端与 CLI 自接 Key</span>
+              </div>
+              <div id="cfg-dir-routing-list" class="routing-list"></div>
+            </div>
+
+            <div class="form-section">
+              <div class="form-section-head">
+                <div class="form-section-title">模型归属管理</div>
+                <span id="cfg-model-routing-meta" class="form-section-meta tabular"></span>
+              </div>
+              <div id="cfg-model-routing-list" class="routing-list routing-list-scroll"></div>
+            </div>
           </div>
 
           <div class="modal-footer">
             <button type="button" id="btn-force-rescan" class="btn btn-secondary">强制全量重扫日志</button>
             <div class="modal-footer-right">
               <button type="button" id="btn-cancel-modal" class="btn btn-ghost">取消</button>
-              <button type="submit" id="btn-save-settings" class="btn btn-primary">保存校准</button>
+              <button type="submit" id="btn-save-settings" class="btn btn-primary">保存设置</button>
             </div>
           </div>
         </form>

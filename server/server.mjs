@@ -14,6 +14,7 @@ import { z } from 'zod';
 import { scanUsageDataAsync } from './parser.mjs';
 import {
   applyCalibration,
+  applyPoolRoutingInput,
   buildDashboardPayload,
   buildDayDetail,
   computeCalibrationMetrics,
@@ -37,7 +38,7 @@ const RESOURCE_META = {
 const DATA_DIR = resolveDataDir();
 
 const usageArgsSchema = z.object({
-  pool: z.enum(['all', 'gemini', 'other']).optional(),
+  pool: z.enum(['all', 'gemini', 'other', 'byok']).optional(),
   model: z.string().min(1).optional(),
   timezone: z.string().min(1).optional(),
   forceRescan: z.boolean().optional(),
@@ -45,7 +46,7 @@ const usageArgsSchema = z.object({
 
 const dayDetailArgsSchema = z.object({
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'date must be YYYY-MM-DD'),
-  pool: z.enum(['all', 'gemini', 'other']).optional(),
+  pool: z.enum(['all', 'gemini', 'other', 'byok']).optional(),
   model: z.string().min(1).optional(),
   timezone: z.string().min(1).optional(),
 });
@@ -60,9 +61,24 @@ const modelWeightsSchema = z
   })
   .strict();
 
+const routingTargetSchema = z.enum(['gemini', 'other', 'byok', 'ignored']);
+const dirDefaultTargetSchema = z.enum(['auto', 'gemini', 'other', 'byok', 'ignored']);
+const routingRuleSchema = z
+  .object({
+    id: z.string().min(1).max(64).optional(),
+    enabled: z.boolean().optional(),
+    pool: routingTargetSchema,
+    dir: z.string().min(1).max(128).nullable().optional(),
+    modelPattern: z.string().min(1).max(256).nullable().optional(),
+    since: z.string().min(1).max(64).nullable().optional(),
+    until: z.string().min(1).max(64).nullable().optional(),
+    note: z.string().max(120).optional(),
+  })
+  .strict();
+
 const calibrationArgsSchema = z.object({
   pool: z.enum(['gemini', 'other']).optional(),
-  viewPool: z.enum(['all', 'gemini', 'other']).optional(),
+  viewPool: z.enum(['all', 'gemini', 'other', 'byok']).optional(),
   planPreset: z.enum(['free', 'pro', 'ultra', 'ultra5x', 'ultra20x', 'auto', 'custom']).optional(),
   fiveHourLimitQu: z.number().positive().max(100000).optional(),
   weeklyLimitQu: z.number().positive().max(1000000).optional(),
@@ -77,6 +93,12 @@ const calibrationArgsSchema = z.object({
   weeklyResetHour: z.number().int().min(0).max(23).optional(),
   timezone: z.string().min(1).optional(),
   modelWeights: modelWeightsSchema.optional(),
+  modelOverrides: z.record(z.string().min(1).max(256), routingTargetSchema.nullable()).optional(),
+  dirDefaults: z.record(z.string().min(1).max(128), dirDefaultTargetSchema.nullable()).optional(),
+  unknownDefault: z.enum(['other', 'byok']).optional(),
+  routingPreset: z.enum(['consumer', 'team_enterprise', 'all_byok']).optional(),
+  routingRules: z.array(routingRuleSchema).max(100).optional(),
+  dismissReviewModels: z.array(z.string().min(1).max(256)).max(500).optional(),
   forceRescan: z.boolean().optional(),
 });
 
@@ -85,8 +107,8 @@ const USAGE_INPUT_JSON_SCHEMA = {
   properties: {
     pool: {
       type: 'string',
-      enum: ['all', 'gemini', 'other'],
-      description: 'Quota pool filter: "gemini" (Gemini models), "other" (Claude/GPT/3P models), or "all" (split overview).',
+      enum: ['all', 'gemini', 'other', 'byok'],
+      description: 'Quota pool filter: "gemini" (Gemini models), "other" (official hosted 3P models), "byok" (self-connected API / BYOK non-subscription pool), or "all" (split overview).',
     },
     model: {
       type: 'string',
@@ -114,7 +136,7 @@ const CALIBRATION_INPUT_JSON_SCHEMA = {
     },
     viewPool: {
       type: 'string',
-      enum: ['all', 'gemini', 'other'],
+      enum: ['all', 'gemini', 'other', 'byok'],
       description: 'Optional dashboard view pool to return after saving settings.',
     },
     planPreset: {
@@ -195,6 +217,57 @@ const CALIBRATION_INPUT_JSON_SCHEMA = {
       additionalProperties: false,
       description: 'Optional per-family quota weight multipliers.',
     },
+    modelOverrides: {
+      type: 'object',
+      additionalProperties: {
+        type: ['string', 'null'],
+        enum: ['gemini', 'other', 'byok', 'ignored', null],
+      },
+      description: 'Per-model pool overrides ("gemini", "other", "byok", "ignored", or null to reset to auto).',
+    },
+    dirDefaults: {
+      type: 'object',
+      additionalProperties: {
+        type: ['string', 'null'],
+        enum: ['auto', 'gemini', 'other', 'byok', 'ignored', null],
+      },
+      description: 'Directory-level default pool routing keyed by dirTag ("auto", "gemini", "other", "byok", "ignored", or null to delete).',
+    },
+    unknownDefault: {
+      type: 'string',
+      enum: ['other', 'byok'],
+      description: 'Default fallback pool for unrecognized bare model IDs ("other" or "byok").',
+    },
+    routingPreset: {
+      type: 'string',
+      enum: ['consumer', 'team_enterprise', 'all_byok'],
+      description: 'Quick pool routing preset: "consumer" (standard subscription), "team_enterprise" (Claude routed to BYOK/PAYG), or "all_byok" (all models to BYOK).',
+    },
+    routingRules: {
+      type: 'array',
+      maxItems: 100,
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          enabled: { type: 'boolean' },
+          pool: { type: 'string', enum: ['gemini', 'other', 'byok', 'ignored'] },
+          dir: { type: ['string', 'null'] },
+          modelPattern: { type: ['string', 'null'] },
+          since: { type: ['string', 'null'] },
+          until: { type: ['string', 'null'] },
+          note: { type: 'string' },
+        },
+        required: ['pool'],
+        additionalProperties: false,
+      },
+      description: 'Ordered scoped routing rules supporting dir, glob modelPattern, and since/until timestamps.',
+    },
+    dismissReviewModels: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Model IDs to dismiss from the unreviewed model callout.',
+    },
     forceRescan: {
       type: 'boolean',
       description: 'Force full rescan of local transcript logs.',
@@ -256,8 +329,8 @@ const TOOLS = [
         },
         pool: {
           type: 'string',
-          enum: ['all', 'gemini', 'other'],
-          description: 'Optional quota pool filter ("all", "gemini", or "other").',
+          enum: ['all', 'gemini', 'other', 'byok'],
+          description: 'Optional quota pool filter ("all", "gemini", "other", or "byok").',
         },
         model: {
           type: 'string',
@@ -323,23 +396,45 @@ function formatSummaryText(payload) {
   const td = payload.today;
   const tot = payload.totals;
   const poolFilter = payload.filter?.pool || 'all';
+  const isByok = poolFilter === 'byok' || fh.limitQu === null;
   const poolLabel =
-    poolFilter === 'gemini' ? 'Gemini 额度池' : poolFilter === 'other' ? '其他模型池（Claude/GPT）' : '全部视图（分池统计）';
+    poolFilter === 'gemini'
+      ? 'Gemini 额度池'
+      : poolFilter === 'other'
+        ? '其他模型池（Claude/GPT）'
+        : poolFilter === 'byok'
+          ? '自接 API / BYOK（不计入订阅额度）'
+          : '全部视图（分池统计）';
   const modelLabel = payload.filter.model === 'all' ? '全部模型' : payload.filter.model;
   const lines = [
     `Antigravity 用量摘要（${poolLabel} | ${modelLabel} | 预设: ${payload.settings.planPreset} | 时区: ${payload.timezone}）`,
   ];
-  if (poolFilter === 'all' && payload.filter.model === 'all' && payload.pools) {
+  if (isByok) {
+    lines.push(
+      `- 自接 API / BYOK（不计入订阅额度）：5h ${fh.totalTokens.toLocaleString('en-US')} Tokens（步数 ${fh.steps}）| 7日 ${wk.totalTokens.toLocaleString('en-US')} Tokens（步数 ${wk.steps}，日均 ${(wk.dailyAverageTokens || 0).toLocaleString('en-US')} Tokens）`
+    );
+    lines.push(
+      `- 今日（${td.date}）：${td.totalTokens.toLocaleString('en-US')} Tokens，步数 ${td.steps}（不计入订阅额度）`
+    );
+  } else if (poolFilter === 'all' && payload.filter.model === 'all' && payload.pools) {
     const g = payload.pools.gemini;
     const o = payload.pools.other;
+    const b = payload.pools.byok;
     lines.push(
       `- Gemini 额度池：5h 已用 ${g.fiveHour.usedPct}%（${g.fiveHour.usedQu}/${g.fiveHour.limitQu} QU，余 ${g.fiveHour.remainingPct}%）| 周已用 ${g.weekly.usedPct}%（${g.weekly.usedQu}/${g.weekly.limitQu} QU，余 ${g.weekly.remainingPct}%）`
     );
     lines.push(
       `- 其他模型池（Claude/GPT）：5h 已用 ${o.fiveHour.usedPct}%（${o.fiveHour.usedQu}/${o.fiveHour.limitQu} QU，余 ${o.fiveHour.remainingPct}%）| 周已用 ${o.weekly.usedPct}%（${o.weekly.usedQu}/${o.weekly.limitQu} QU，余 ${o.weekly.remainingPct}%）`
     );
+    if (b && b.totals.steps > 0) {
+      lines.push(
+        `- 自接 API / BYOK（不计入订阅额度）：5h ${b.fiveHour.totalTokens.toLocaleString('en-US')} Tokens（${b.fiveHour.steps} 步）| 7日 ${b.weekly.totalTokens.toLocaleString('en-US')} Tokens（${b.weekly.steps} 步）`
+      );
+    }
+    const byokTodayNote =
+      b && b.today.steps > 0 ? ` / 自接 ${b.today.totalTokens.toLocaleString('en-US')} Tok` : '';
     lines.push(
-      `- 今日（${td.date}）：共 ${td.qu} QU（Gemini 周 ${g.today.weeklyPct}% / 其他 周 ${o.today.weeklyPct}%），步数 ${td.steps}`
+      `- 今日（${td.date}）：共 ${td.qu} QU（Gemini 周 ${g.today.weeklyPct}% / 其他 周 ${o.today.weeklyPct}%${byokTodayNote}），步数 ${td.steps}`
     );
   } else {
     lines.push(`- 5 小时窗口：已用 ${fh.usedPct}%（${fh.usedQu} / ${fh.limitQu} QU），剩余 ${fh.remainingPct}%，步数 ${fh.steps}`);
@@ -352,6 +447,13 @@ function formatSummaryText(payload) {
 
 function formatDayDetailText(detail) {
   const t = detail.totals;
+  if (detail.pool === 'byok' || t.weeklyPct === null) {
+    return [
+      `${detail.date}（${detail.weekday}）用量详情（自接 API / BYOK，不计入订阅额度）：`,
+      `- 总 Token ${t.totalTokens.toLocaleString('en-US')}，步数 ${t.steps}，参考 ${t.qu} QU`,
+      `- 模型数：${detail.models.length}，会话数：${detail.conversations.length}`,
+    ].join('\n');
+  }
   return [
     `${detail.date}（${detail.weekday}）用量详情：`,
     `- 消耗 ${t.qu} QU，周占比 ${t.weeklyPct}%，5h 峰值 ${t.peakFiveHourPct}%，步数 ${t.steps}，总 Token ${t.totalTokens.toLocaleString('en-US')}`,
@@ -405,7 +507,8 @@ async function handleCalibration(rawArgs) {
     allowRecentCache: !args.forceRescan,
   });
 
-  // Measure current window QU using any timezone/weeklyMode/modelWeights updates applied first
+  // Measure current window QU using any timezone/weeklyMode/modelWeights/poolRouting updates applied first
+  const preRouting = applyPoolRoutingInput(currentSettings.poolRouting, args).poolRouting;
   const preSettings = {
     ...currentSettings,
     timezone: args.timezone && isValidTimezone(args.timezone) ? args.timezone : currentSettings.timezone,
@@ -417,6 +520,7 @@ async function handleCalibration(rawArgs) {
       ...(currentSettings.modelWeights || {}),
       ...(args.modelWeights || {}),
     },
+    poolRouting: preRouting,
   };
   const needPeaks = args.planPreset === 'auto';
   const metrics = computeCalibrationMetrics(

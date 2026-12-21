@@ -22,6 +22,146 @@ export const OTHER_DEFAULT_LIMITS = {
   ultra20x: { fiveHourLimitQu: 200, weeklyLimitQu: 800 },
 };
 
+const ROUTING_TARGET_SET = new Set(['gemini', 'other', 'byok', 'ignored']);
+const DIR_DEFAULT_TARGET_SET = new Set(['auto', 'gemini', 'other', 'byok', 'ignored']);
+const FORBIDDEN_OBJ_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_MODEL_OVERRIDES = 500;
+const MAX_DIR_DEFAULTS = 32;
+const MAX_ROUTING_RULES = 100;
+const MAX_DISMISSED_REVIEW_MODELS = 500;
+
+export const DEFAULT_POOL_ROUTING = {
+  unknownDefault: 'other',
+  modelOverrides: {},
+  dirDefaults: {},
+  rules: [],
+  dismissedReviewModels: [],
+};
+
+export function normalizePoolRouting(input) {
+  const src = input && typeof input === 'object' ? input : {};
+  const unknownDefault = src.unknownDefault === 'byok' ? 'byok' : 'other';
+
+  const modelOverrides = {};
+  if (src.modelOverrides && typeof src.modelOverrides === 'object' && !Array.isArray(src.modelOverrides)) {
+    const seenLower = new Map();
+    const entries = Object.entries(src.modelOverrides);
+    for (let i = 0; i < entries.length; i += 1) {
+      const [rawKey, rawVal] = entries[i];
+      if (typeof rawKey !== 'string') continue;
+      const key = rawKey.trim().slice(0, 256);
+      if (!key || !ROUTING_TARGET_SET.has(rawVal)) continue;
+      const lower = key.toLowerCase();
+      if (FORBIDDEN_OBJ_KEYS.has(lower)) continue;
+      if (seenLower.has(lower)) {
+        const prevKey = seenLower.get(lower);
+        if (prevKey !== key) delete modelOverrides[prevKey];
+      } else if (seenLower.size >= MAX_MODEL_OVERRIDES) {
+        continue;
+      }
+      seenLower.set(lower, key);
+      modelOverrides[key] = rawVal;
+    }
+  }
+
+  const dirDefaults = {};
+  if (src.dirDefaults && typeof src.dirDefaults === 'object' && !Array.isArray(src.dirDefaults)) {
+    const seenLower = new Map();
+    const entries = Object.entries(src.dirDefaults);
+    for (let i = 0; i < entries.length; i += 1) {
+      const [rawKey, rawVal] = entries[i];
+      if (typeof rawKey !== 'string') continue;
+      const key = rawKey.trim().slice(0, 128);
+      if (!key || !DIR_DEFAULT_TARGET_SET.has(rawVal)) continue;
+      const lower = key.toLowerCase();
+      if (FORBIDDEN_OBJ_KEYS.has(lower)) continue;
+      if (seenLower.has(lower)) {
+        const prevKey = seenLower.get(lower);
+        if (prevKey !== key) delete dirDefaults[prevKey];
+      } else if (seenLower.size >= MAX_DIR_DEFAULTS) {
+        continue;
+      }
+      seenLower.set(lower, key);
+      dirDefaults[key] = rawVal;
+    }
+  }
+
+  const rules = [];
+  if (Array.isArray(src.rules)) {
+    for (let i = 0; i < src.rules.length && rules.length < MAX_ROUTING_RULES; i += 1) {
+      const r = src.rules[i];
+      if (!r || typeof r !== 'object') continue;
+      if (!ROUTING_TARGET_SET.has(r.pool)) continue;
+
+      let since = null;
+      let sinceMs = null;
+      if (typeof r.since === 'string' && r.since.trim()) {
+        const parsed = Date.parse(r.since.trim());
+        if (!Number.isFinite(parsed)) continue;
+        sinceMs = parsed;
+        since = new Date(parsed).toISOString();
+      }
+
+      let until = null;
+      let untilMs = null;
+      if (typeof r.until === 'string' && r.until.trim()) {
+        const parsed = Date.parse(r.until.trim());
+        if (!Number.isFinite(parsed)) continue;
+        untilMs = parsed;
+        until = new Date(parsed).toISOString();
+      }
+
+      if (sinceMs !== null && untilMs !== null && sinceMs > untilMs) continue;
+
+      const id =
+        typeof r.id === 'string' && r.id.trim()
+          ? r.id.trim().slice(0, 64)
+          : `rule-${rules.length + 1}`;
+      const dir = typeof r.dir === 'string' && r.dir.trim() ? r.dir.trim().slice(0, 128) : null;
+      const modelPattern =
+        typeof r.modelPattern === 'string' && r.modelPattern.trim()
+          ? r.modelPattern.trim().slice(0, 256)
+          : null;
+      const ruleObj = {
+        id,
+        enabled: r.enabled !== false,
+        pool: r.pool,
+        dir,
+        modelPattern,
+        since,
+        until,
+      };
+      if (typeof r.note === 'string' && r.note.trim()) {
+        ruleObj.note = r.note.trim().slice(0, 120);
+      }
+      rules.push(ruleObj);
+    }
+  }
+
+  const dismissedReviewModels = [];
+  if (Array.isArray(src.dismissedReviewModels)) {
+    const seen = new Set();
+    for (let i = 0; i < src.dismissedReviewModels.length && dismissedReviewModels.length < MAX_DISMISSED_REVIEW_MODELS; i += 1) {
+      const raw = src.dismissedReviewModels[i];
+      if (typeof raw !== 'string') continue;
+      const trimmed = raw.trim().slice(0, 256);
+      if (!trimmed) continue;
+      const lower = trimmed.toLowerCase();
+      if (seen.has(lower)) continue;
+      seen.add(lower);
+      dismissedReviewModels.push(trimmed);
+    }
+  }
+
+  return {
+    unknownDefault,
+    modelOverrides,
+    dirDefaults,
+    rules,
+    dismissedReviewModels,
+  };
+}
+
 export const DEFAULT_SETTINGS = {
   planPreset: 'pro',
   fiveHourLimitQu: 25,
@@ -39,6 +179,7 @@ export const DEFAULT_SETTINGS = {
   calibratedOtherFiveHour: false,
   calibratedOtherWeekly: false,
   lastCalibratedOtherAt: null,
+  poolRouting: normalizePoolRouting(DEFAULT_POOL_ROUTING),
 };
 
 const tzValidityCache = new Map();
@@ -184,6 +325,7 @@ export function normalizeSettings(input) {
     calibratedOtherFiveHour: Boolean(src.calibratedOtherFiveHour),
     calibratedOtherWeekly: Boolean(src.calibratedOtherWeekly),
     lastCalibratedOtherAt: typeof src.lastCalibratedOtherAt === 'string' ? src.lastCalibratedOtherAt : null,
+    poolRouting: normalizePoolRouting(src.poolRouting),
   };
 }
 

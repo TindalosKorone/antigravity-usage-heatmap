@@ -1,4 +1,9 @@
-import { DEFAULT_MODEL_WEIGHTS, isValidTimezone } from './store.mjs';
+import {
+  DEFAULT_MODEL_WEIGHTS,
+  DEFAULT_POOL_ROUTING,
+  isValidTimezone,
+  normalizePoolRouting,
+} from './store.mjs';
 
 export const FIVE_HOUR_MS = 5 * 60 * 60 * 1000;
 export const DAY_MS = 24 * 60 * 60 * 1000;
@@ -19,13 +24,56 @@ export const OTHER_PLAN_PRESETS = {
 };
 
 export const QUOTA_POOLS = ['gemini', 'other'];
+export const ALL_POOLS = ['gemini', 'other', 'byok'];
+export const ROUTING_TARGETS = ['gemini', 'other', 'byok', 'ignored'];
+export const ROUTING_PRESETS = ['consumer', 'team_enterprise', 'all_byok'];
+
+const ROUTING_TARGET_SET = new Set(ROUTING_TARGETS);
+const DIR_DEFAULT_TARGET_SET = new Set(['auto', 'gemini', 'other', 'byok', 'ignored']);
+
+const RE_BYOK_COLON_TAG = /:[a-z0-9._-]+$/i;
+const RE_BYOK_GW_PREFIX = /^(?:magpie-|or--|ocgo[-_]|codex--|ollama--|gemini--|byom--)/i;
+const RE_BYOK_PROVIDER_PREFIX =
+  /^(?:byom|openrouter|ollama|lmstudio|vllm|llamacpp|local|custom|proxy|litellm|oneapi|newapi|siliconflow|together|fireworks|groq|cerebras|deepinfra|bedrock|azure|vertex|aimlapi|kiro|chatgpt)[/:_-]/i;
+const RE_BYOK_EFFORT_TAG = /~e(?:low|medium|high|xhigh|max|on|off)(?:$|[^a-z])/i;
+const RE_BYOK_WEIGHT_EXT = /\.(?:litertlm|gguf|onnx|safetensors|bin)$/i;
+const RE_BYOK_PICKER_TAG =
+  /\((?:ai studio|codex|ollama|ollama local|openrouter|opencode go|byok|byom|custom|local)\)$/i;
+
+const RE_BYOK_OPENAI =
+  /^(?:gpt-(?:3\.5|4|5|6|7|8|9|o(?!ss(?:$|[-._])))|chatgpt-|codex\b|o[134](?:$|[-._])|text-embedding-|whisper-|dall-e-)/i;
+const RE_BYOK_CLAUDE = /^(?:claude-haiku|claude-[23](?:$|[-._])|claude-instant)/i;
+const RE_BYOK_EXTERNAL_FAMILY =
+  /^(?:deepseek|kimi|moonshot|glm|chatglm|qwen|qwq|minimax|abab|grok|mistral|mixtral|codestral|devstral|pixtral|llama|meta-llama|gemma|phi-?\d|yi-|doubao|ep-|ernie|hunyuan|step-|command-r|sonar|nemotron|internlm|baichuan|spark|jamba|nova-|titan-|cohere)/i;
+
+const RE_MODEL_PLACEHOLDER = /^model_placeholder_m(\d+)$/i;
+
+const RE_OFFICIAL_GEMINI =
+  /^(?:gemini-(?:[2-9](?:\.\d+|-\d+)?|pro|flash|helium|neon|carbon|hydrogen|argon|ultra|nano)|(?:neon|carbon|helium|hydrogen|argon|orchestrator)(?:$|[-_])|model_(?:google_)?gemini_|nano[-_\s]?banana)/i;
+const RE_OFFICIAL_OTHER =
+  /^(?:claude-(?:sonnet|opus)-(?:4[-.]5|4[-.]6|[5-9](?:[-.]\d+)?)(?:$|[-_])|model_claude_(?:sonnet|opus)|gpt-oss-|model_openai_gpt_oss_)/i;
+
+const LABEL_ACRONYMS = {
+  xhigh: 'XHigh',
+  agy: 'AGY',
+  gpt: 'GPT',
+  oss: 'OSS',
+  api: 'API',
+  byom: 'BYOM',
+  byok: 'BYOK',
+  glm: 'GLM',
+  openrouter: 'OpenRouter',
+  deepseek: 'DeepSeek',
+  chatgpt: 'ChatGPT',
+  openai: 'OpenAI',
+};
 
 const WEEKDAY_MAP = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
 const WEEKDAY_LABELS_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 
 const tzContextCache = new Map();
 const modelFamilyCache = new Map();
-const modelPoolCache = new Map();
+const autoClassifyCache = new Map();
 const modelLabelCache = new Map();
 const flattenedEventsCache = new Map();
 const weakEventsCache = new WeakMap();
@@ -195,72 +243,379 @@ function zonedLocalToUtcMs(year, month, day, hour, minute, tz) {
   return guess;
 }
 
-export function classifyQuotaPool(modelId) {
-  const key = String(modelId || 'legacy');
-  const cached = modelPoolCache.get(key);
-  if (cached !== undefined) return cached;
-  const id = key.toLowerCase();
-  let pool;
-  if (
-    id.includes('claude') ||
-    id.includes('anthropic') ||
-    id.includes('opus') ||
-    id.includes('sonnet') ||
-    id.includes('haiku') ||
-    id.includes('gpt') ||
-    id.includes('openai') ||
-    id.includes('codex') ||
-    /(^|[-_/])o[134]($|[-_])/.test(id)
-  ) {
-    pool = 'other';
-  } else if (
-    id === 'legacy' ||
-    id === 'checkpoint' ||
-    id.includes('gemini') ||
-    id.includes('neon') ||
-    id.includes('carbon') ||
-    id.includes('helium') ||
-    id.includes('hydrogen') ||
-    id.includes('flash') ||
-    id.includes('orchestrator')
-  ) {
-    pool = 'gemini';
-  } else {
-    pool = 'other';
+function matchGlobLower(pattern, text) {
+  let pi = 0;
+  let ti = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+  while (ti < text.length) {
+    if (pi < pattern.length && (pattern[pi] === '?' || pattern[pi] === text[ti])) {
+      pi += 1;
+      ti += 1;
+    } else if (pi < pattern.length && pattern[pi] === '*') {
+      starIdx = pi;
+      matchIdx = ti;
+      pi += 1;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      matchIdx += 1;
+      ti = matchIdx;
+    } else {
+      return false;
+    }
   }
-  if (modelPoolCache.size > 512) modelPoolCache.clear();
-  modelPoolCache.set(key, pool);
-  return pool;
+  while (pi < pattern.length && pattern[pi] === '*') {
+    pi += 1;
+  }
+  return pi === pattern.length;
+}
+
+function classifyModelAuto(modelId, unknownDefault = 'other') {
+  const key = String(modelId || 'legacy');
+  const unkPool = unknownDefault === 'byok' ? 'byok' : 'other';
+  const cacheKey = `${unkPool}\0${key}`;
+  const cached = autoClassifyCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+
+  const lower = key.trim().toLowerCase();
+  let result;
+
+  // Step 2A: Explicit BYOK / Gateway / URI / Local structural syntax
+  if (
+    lower.includes('://') ||
+    lower.includes('/') ||
+    RE_BYOK_COLON_TAG.test(lower) ||
+    RE_BYOK_GW_PREFIX.test(lower) ||
+    RE_BYOK_PROVIDER_PREFIX.test(lower) ||
+    lower.includes('@~byom') ||
+    RE_BYOK_EFFORT_TAG.test(lower) ||
+    RE_BYOK_WEIGHT_EXT.test(lower) ||
+    RE_BYOK_PICKER_TAG.test(lower)
+  ) {
+    result = { pool: 'byok', matchSource: 'byok_syntax', confidence: 'high', needsReview: false };
+  } else if (
+    // Step 2B: Explicit non-Antigravity 3P model families (before official allowlists)
+    RE_BYOK_OPENAI.test(lower) ||
+    RE_BYOK_CLAUDE.test(lower) ||
+    RE_BYOK_EXTERNAL_FAMILY.test(lower)
+  ) {
+    result = { pool: 'byok', matchSource: 'byok_family', confidence: 'high', needsReview: false };
+  } else {
+    // Step 2C: MODEL_PLACEHOLDER_M<n> catalog bands
+    const pm = RE_MODEL_PLACEHOLDER.exec(lower);
+    if (pm) {
+      const n = Number(pm[1]);
+      if (n >= 400 && n <= 405) {
+        result = { pool: 'other', matchSource: 'placeholder_band', confidence: 'medium', needsReview: false };
+      } else if ((n >= 334 && n <= 399) || n >= 700) {
+        result = { pool: 'byok', matchSource: 'placeholder_band', confidence: 'medium', needsReview: true };
+      } else {
+        result = { pool: 'gemini', matchSource: 'placeholder_band', confidence: 'medium', needsReview: false };
+      }
+    } else if (lower === 'legacy' || lower === 'checkpoint' || RE_OFFICIAL_GEMINI.test(lower)) {
+      // Step 2D: Strict anchored official allowlists
+      result = { pool: 'gemini', matchSource: 'official_gemini', confidence: 'high', needsReview: false };
+    } else if (RE_OFFICIAL_OTHER.test(lower)) {
+      result = { pool: 'other', matchSource: 'official_other', confidence: 'high', needsReview: false };
+    } else {
+      // Step 2E: Unrecognized bare slug fallback
+      result = { pool: unkPool, matchSource: 'fallback_unknown', confidence: 'low', needsReview: true };
+    }
+  }
+
+  if (autoClassifyCache.size > 1024) autoClassifyCache.clear();
+  autoClassifyCache.set(cacheKey, result);
+  return result;
+}
+
+export function classifyQuotaPool(modelId, unknownDefault = 'other') {
+  return classifyModelAuto(modelId, unknownDefault).pool;
+}
+
+export function createPoolResolver(settings) {
+  const routing = normalizePoolRouting(settings?.poolRouting);
+  const unknownDefault = routing.unknownDefault;
+
+  const overrideMap = new Map();
+  for (const [k, v] of Object.entries(routing.modelOverrides)) {
+    overrideMap.set(k.toLowerCase(), v);
+  }
+
+  const dirDefaultMap = new Map();
+  for (const [k, v] of Object.entries(routing.dirDefaults)) {
+    if (v && v !== 'auto') {
+      dirDefaultMap.set(k.toLowerCase(), v);
+    }
+  }
+
+  const dismissedSet = new Set();
+  for (let i = 0; i < routing.dismissedReviewModels.length; i += 1) {
+    dismissedSet.add(routing.dismissedReviewModels[i].toLowerCase());
+  }
+
+  const customRules = [];
+  const presetRules = [];
+  let hasCustomTimeRules = false;
+  let hasPresetTimeRules = false;
+  for (let i = 0; i < routing.rules.length; i += 1) {
+    const r = routing.rules[i];
+    if (r.enabled === false) continue;
+    const sinceMs = r.since ? Date.parse(r.since) : NaN;
+    const untilMs = r.until ? Date.parse(r.until) : NaN;
+    const validSince = Number.isFinite(sinceMs) ? sinceMs : null;
+    const validUntil = Number.isFinite(untilMs) ? untilMs : null;
+    const compiled = {
+      id: r.id,
+      pool: r.pool,
+      dirLower: r.dir ? r.dir.toLowerCase() : null,
+      patternLower: r.modelPattern ? r.modelPattern.toLowerCase() : null,
+      sinceMs: validSince,
+      untilMs: validUntil,
+    };
+    const isPreset = String(r.id || '').startsWith('preset-');
+    if (isPreset) {
+      if (validSince !== null || validUntil !== null) hasPresetTimeRules = true;
+      presetRules.push(compiled);
+    } else {
+      if (validSince !== null || validUntil !== null) hasCustomTimeRules = true;
+      customRules.push(compiled);
+    }
+  }
+  const hasTimeRules = hasCustomTimeRules || hasPresetTimeRules;
+
+  const staticCacheByDir = new Map();
+
+  function matchRuleList(ruleList, modelLower, dirLower, tsMs, checkTime) {
+    for (let i = 0; i < ruleList.length; i += 1) {
+      const rule = ruleList[i];
+      if (rule.dirLower && rule.dirLower !== dirLower) continue;
+      if (rule.patternLower && !matchGlobLower(rule.patternLower, modelLower)) continue;
+      if (checkTime) {
+        if (rule.sinceMs !== null && (tsMs === null || tsMs < rule.sinceMs)) continue;
+        if (rule.untilMs !== null && (tsMs === null || tsMs > rule.untilMs)) continue;
+      }
+      return rule;
+    }
+    return null;
+  }
+
+  function evaluateStatic(modelId, dirTag) {
+    let byModel = staticCacheByDir.get(dirTag);
+    if (byModel) {
+      const cached = byModel.get(modelId);
+      if (cached !== undefined) return cached;
+    }
+
+    const auto = classifyModelAuto(modelId, unknownDefault);
+    const modelLower = modelId.toLowerCase();
+    const dirLower = dirTag ? dirTag.toLowerCase() : '';
+
+    let res = null;
+
+    // Layer 3.1: custom user rules (non-preset; evaluated here when no custom time rules exist)
+    if (!hasCustomTimeRules && customRules.length > 0) {
+      const rule = matchRuleList(customRules, modelLower, dirLower, null, false);
+      if (rule) {
+        res = {
+          pool: rule.pool,
+          autoPool: auto.pool,
+          matchSource: 'user_rule',
+          confidence: 'high',
+          needsReview: false,
+          overridden: true,
+          matchedRuleId: rule.id,
+        };
+      }
+    }
+
+    // Layer 3.2: exact per-model override
+    if (!res) {
+      const ov = overrideMap.get(modelLower);
+      if (ov) {
+        res = {
+          pool: ov,
+          autoPool: auto.pool,
+          matchSource: 'user_override',
+          confidence: 'high',
+          needsReview: false,
+          overridden: true,
+          matchedRuleId: null,
+        };
+      }
+    }
+
+    // Layer 3.3: directory-level default
+    if (!res && dirLower) {
+      const dd = dirDefaultMap.get(dirLower);
+      if (dd) {
+        res = {
+          pool: dd,
+          autoPool: auto.pool,
+          matchSource: 'dir_default',
+          confidence: 'high',
+          needsReview: false,
+          overridden: true,
+          matchedRuleId: null,
+        };
+      }
+    }
+
+    // Layer 3.4: routing preset rules (after modelOverrides & dirDefaults, before Layer 2 auto)
+    if (!res && !hasPresetTimeRules && presetRules.length > 0) {
+      const rule = matchRuleList(presetRules, modelLower, dirLower, null, false);
+      if (rule) {
+        res = {
+          pool: rule.pool,
+          autoPool: auto.pool,
+          matchSource: 'user_rule',
+          confidence: 'high',
+          needsReview: false,
+          overridden: true,
+          matchedRuleId: rule.id,
+        };
+      }
+    }
+
+    // Layer 2: auto classification
+    if (!res) {
+      const dismissed = dismissedSet.has(modelLower);
+      res = {
+        pool: auto.pool,
+        autoPool: auto.pool,
+        matchSource: auto.matchSource,
+        confidence: auto.confidence,
+        needsReview: Boolean(auto.needsReview && !dismissed),
+        overridden: false,
+        matchedRuleId: null,
+      };
+    }
+
+    if (!byModel) {
+      byModel = new Map();
+      staticCacheByDir.set(dirTag, byModel);
+    }
+    byModel.set(modelId, res);
+    return res;
+  }
+
+  function resolve(modelId, ctx = null) {
+    const key = String(modelId || 'legacy');
+    const dirTag = ctx && typeof ctx.dirTag === 'string' ? ctx.dirTag : '';
+
+    if (!hasTimeRules) {
+      return evaluateStatic(key, dirTag);
+    }
+
+    const tsMs = ctx && Number.isFinite(ctx.tsMs) ? ctx.tsMs : null;
+    const modelLower = key.toLowerCase();
+    const dirLower = dirTag ? dirTag.toLowerCase() : '';
+
+    // Layer 3.1: custom user rules evaluated in strict order when custom time predicates exist
+    if (hasCustomTimeRules) {
+      const rule = matchRuleList(customRules, modelLower, dirLower, tsMs, true);
+      if (rule) {
+        const auto = classifyModelAuto(key, unknownDefault);
+        return {
+          pool: rule.pool,
+          autoPool: auto.pool,
+          matchSource: 'user_rule',
+          confidence: 'high',
+          needsReview: false,
+          overridden: true,
+          matchedRuleId: rule.id,
+        };
+      }
+    }
+
+    const baseRes = evaluateStatic(key, dirTag);
+    if (baseRes.overridden || !hasPresetTimeRules) {
+      return baseRes;
+    }
+
+    // Layer 3.4 fallback for time-scoped preset rules (if any)
+    const presetMatch = matchRuleList(presetRules, modelLower, dirLower, tsMs, true);
+    if (presetMatch) {
+      return {
+        pool: presetMatch.pool,
+        autoPool: baseRes.autoPool,
+        matchSource: 'user_rule',
+        confidence: 'high',
+        needsReview: false,
+        overridden: true,
+        matchedRuleId: presetMatch.id,
+      };
+    }
+    return baseRes;
+  }
+
+  return {
+    routing,
+    hasTimeRules,
+    overrideMap,
+    dirDefaultMap,
+    dismissedSet,
+    resolve,
+  };
+}
+
+export function resolveModelPool(modelId, settings, ctx = null) {
+  return createPoolResolver(settings).resolve(modelId, ctx);
 }
 
 export function classifyModelFamily(modelId) {
   const key = String(modelId || 'legacy');
   const cached = modelFamilyCache.get(key);
   if (cached !== undefined) return cached;
-  const id = key.toLowerCase();
+  const auto = classifyModelAuto(key, 'other');
   let family = 'legacy';
-  if (id.includes('neon')) {
-    family = 'neon';
-  } else if (id.includes('carbon')) {
-    family = 'carbon';
-  } else if (id.includes('helium')) {
-    family = 'helium';
-  } else if (id.includes('hydrogen') || id.includes('checkpoint')) {
-    family = 'hydrogen';
-  } else if (id.includes('orchestrator')) {
-    family = 'carbon';
-  } else if (id.includes('opus')) {
-    family = 'neon';
-  } else if (id.includes('sonnet')) {
-    family = 'carbon';
-  } else if (id.includes('haiku') || id.includes('flash')) {
-    family = 'hydrogen';
-  } else if (id.includes('claude') || /(^|[-_])pro($|[-_])/.test(id)) {
-    family = 'neon';
+  if (auto.pool === 'byok') {
+    family = 'byok';
+  } else {
+    const id = key.toLowerCase();
+    if (id.includes('neon')) {
+      family = 'neon';
+    } else if (id.includes('carbon') || id.includes('argon')) {
+      family = 'carbon';
+    } else if (id.includes('helium')) {
+      family = 'helium';
+    } else if (id.includes('hydrogen') || id.includes('checkpoint')) {
+      family = 'hydrogen';
+    } else if (id.includes('orchestrator')) {
+      family = 'carbon';
+    } else if (id.includes('opus')) {
+      family = 'neon';
+    } else if (id.includes('sonnet')) {
+      family = 'carbon';
+    } else if (id.includes('flash')) {
+      family = 'hydrogen';
+    } else if (id.includes('claude') || /(^|[-_])pro($|[-_])/.test(id)) {
+      family = 'neon';
+    }
   }
   if (modelFamilyCache.size > 512) modelFamilyCache.clear();
   modelFamilyCache.set(key, family);
   return family;
+}
+
+function formatDashSegment(seg) {
+  const colonIdx = seg.lastIndexOf(':');
+  let base = seg;
+  let tagSuffix = '';
+  if (colonIdx > 0 && colonIdx < seg.length - 1) {
+    base = seg.slice(0, colonIdx);
+    tagSuffix = ` (${seg.slice(colonIdx + 1)})`;
+  }
+  const formatted = base
+    .replace(/(?<=-)([1-9]\d?)-(\d)(?=-|$)(?!-\d{2}(?=-|$))/g, '$1.$2')
+    .split('-')
+    .filter(Boolean)
+    .map((part) => {
+      const lower = part.toLowerCase();
+      if (LABEL_ACRONYMS[lower]) return LABEL_ACRONYMS[lower];
+      return part.charAt(0).toUpperCase() + part.slice(1);
+    })
+    .join(' ');
+  return `${formatted}${tagSuffix}`;
 }
 
 export function formatModelLabel(modelId) {
@@ -268,20 +623,40 @@ export function formatModelLabel(modelId) {
   const cached = modelLabelCache.get(raw);
   if (cached !== undefined) return cached;
   let label;
-  if (raw === 'checkpoint') label = 'Checkpoint';
-  else if (raw === 'legacy') label = 'Legacy (旧版)';
-  else {
-    label = raw
-      .replace(/(?<=-)([1-9]\d?)-(\d)(?=-|$)(?!-\d{2}(?=-|$))/g, '$1.$2')
-      .split('-')
-      .map((part) => {
-        const lower = part.toLowerCase();
-        if (lower === 'xhigh') return 'XHigh';
-        if (lower === 'agy') return 'AGY';
-        if (lower === 'gpt') return 'GPT';
-        return part.charAt(0).toUpperCase() + part.slice(1);
-      })
-      .join(' ');
+  if (raw === 'checkpoint') {
+    label = 'Checkpoint';
+  } else if (raw === 'legacy') {
+    label = 'Legacy (旧版)';
+  } else {
+    const pm = RE_MODEL_PLACEHOLDER.exec(raw);
+    if (pm) {
+      label = `Placeholder M${pm[1]}`;
+    } else if (/^gemini-api:\/\//i.test(raw)) {
+      let rest = raw.slice('gemini-api://'.length).replace(/~e(?:low|medium|high|xhigh|max|on|off)$/i, '');
+      const modelsMatch = /\/models\/(.+)$/i.exec(rest);
+      if (modelsMatch) {
+        const inner = modelsMatch[1]
+          .split('/')
+          .filter(Boolean)
+          .map((seg) => formatDashSegment(seg))
+          .join(' / ');
+        label = `${inner} (API)`;
+      } else {
+        rest = rest.replace(/~s/g, '/').replace(/--/g, '/');
+        const parts = rest.split('/').filter(Boolean);
+        label = parts
+          .map((seg, idx) => (idx === 0 && seg.toLowerCase() === 'or' ? 'OR' : formatDashSegment(seg)))
+          .join(' / ');
+      }
+    } else if (raw.includes('/')) {
+      label = raw
+        .split('/')
+        .filter(Boolean)
+        .map((seg) => formatDashSegment(seg))
+        .join(' / ');
+    } else {
+      label = formatDashSegment(raw);
+    }
   }
   if (modelLabelCache.size > 512) modelLabelCache.clear();
   modelLabelCache.set(raw, label);
@@ -290,6 +665,7 @@ export function formatModelLabel(modelId) {
 
 export function getModelWeight(modelId, modelWeights) {
   const family = classifyModelFamily(modelId);
+  if (family === 'byok') return 1.0;
   const w = modelWeights && Number.isFinite(Number(modelWeights[family]))
     ? Number(modelWeights[family])
     : DEFAULT_MODEL_WEIGHTS[family];
@@ -338,6 +714,9 @@ function getFlattenedEvents(parsedData, settings) {
   }
 
   const metadata = parsedData.metadata || {};
+  const convDirTags = parsedData.convDirTags && typeof parsedData.convDirTags === 'object'
+    ? parsedData.convDirTags
+    : {};
   const modelsDict = Array.isArray(parsedData.models) ? parsedData.models : null;
   const rootCache = new Map();
   const modelMetaCache = new Map();
@@ -350,6 +729,7 @@ function getFlattenedEvents(parsedData, settings) {
       rootCache.set(convId, rootId);
     }
     const isSubagent = rootId !== convId;
+    const dirTag = typeof convDirTags[convId] === 'string' ? convDirTags[convId] : '';
 
     for (let i = 0; i < records.length; i += 1) {
       const rec = records[i];
@@ -363,9 +743,8 @@ function getFlattenedEvents(parsedData, settings) {
       let mm = modelMetaCache.get(model);
       if (!mm) {
         const family = classifyModelFamily(model);
-        const pool = classifyQuotaPool(model);
         const weight = getModelWeight(model, weights);
-        mm = { family, pool, weight };
+        mm = { family, weight };
         modelMetaCache.set(model, mm);
       }
 
@@ -378,7 +757,6 @@ function getFlattenedEvents(parsedData, settings) {
         tsMs,
         model,
         family: mm.family,
-        pool: mm.pool,
         weight: mm.weight,
         steps,
         inputTokens,
@@ -389,6 +767,7 @@ function getFlattenedEvents(parsedData, settings) {
         convId,
         rootId,
         isSubagent,
+        dirTag,
       });
     }
   }
@@ -549,10 +928,32 @@ function computeStreaks(activeDatesSorted, todayDate) {
   return { currentStreak: current, longestStreak: longest };
 }
 
-function buildConversationList(events, metadata, geminiLimits, otherLimits, tzCtx, limit = 15) {
+function buildConversationList(
+  events,
+  metadata,
+  geminiLimits,
+  otherLimits,
+  tzCtx,
+  limit = 15,
+  resolver = null,
+  isByokView = false,
+  poolCodes = null,
+  fixedCode = -1
+) {
   const byRoot = new Map();
   for (let i = 0; i < events.length; i += 1) {
     const ev = events[i];
+    let code;
+    if (poolCodes) {
+      code = poolCodes[i];
+    } else if (fixedCode >= 0) {
+      code = fixedCode;
+    } else {
+      const evPool = resolver ? resolver.resolve(ev.model, ev).pool : classifyQuotaPool(ev.model);
+      if (evPool === 'ignored') continue;
+      code = evPool === 'byok' ? 2 : evPool === 'other' ? 1 : 0;
+    }
+
     let entry = byRoot.get(ev.rootId);
     if (!entry) {
       entry = {
@@ -561,17 +962,28 @@ function buildConversationList(events, metadata, geminiLimits, otherLimits, tzCt
         qu: 0,
         geminiQu: 0,
         otherQu: 0,
+        byokQu: 0,
+        geminiSteps: 0,
+        otherSteps: 0,
+        byokSteps: 0,
         totalTokens: 0,
         lastTsMs: ev.tsMs,
         subagents: new Set(),
       };
       byRoot.set(ev.rootId, entry);
     }
-    const isOther = (ev.pool || classifyQuotaPool(ev.model)) === 'other';
     entry.steps += ev.steps;
     entry.qu += ev.qu;
-    if (isOther) entry.otherQu += ev.qu;
-    else entry.geminiQu += ev.qu;
+    if (code === 2) {
+      entry.byokQu += ev.qu;
+      entry.byokSteps += ev.steps;
+    } else if (code === 1) {
+      entry.otherQu += ev.qu;
+      entry.otherSteps += ev.steps;
+    } else {
+      entry.geminiQu += ev.qu;
+      entry.geminiSteps += ev.steps;
+    }
     entry.totalTokens += ev.totalTokens;
     if (ev.tsMs > entry.lastTsMs) entry.lastTsMs = ev.tsMs;
     if (ev.isSubagent) entry.subagents.add(ev.convId);
@@ -582,18 +994,28 @@ function buildConversationList(events, metadata, geminiLimits, otherLimits, tzCt
     const meta = metadata[entry.id] || {};
     const title = meta.title || entry.id.slice(0, 8);
     const lastModifiedAt = meta.lastModifiedAt || new Date(entry.lastTsMs).toISOString();
-    const pool =
-      entry.otherQu > 0 && entry.geminiQu === 0
-        ? 'other'
-        : entry.geminiQu > 0 && entry.otherQu > 0
-          ? 'mixed'
-          : 'gemini';
+    const hasGem = entry.geminiSteps > 0;
+    const hasOth = entry.otherSteps > 0;
+    const hasByok = entry.byokSteps > 0;
+
+    let pool;
     let weeklyPct;
     let fiveHourPct;
-    if (pool === 'other') {
-      weeklyPct = round((entry.qu / otherLimits.weeklyLimitQu) * 100, 2);
-      fiveHourPct = round((entry.qu / otherLimits.fiveHourLimitQu) * 100, 2);
-    } else if (pool === 'mixed') {
+    if (hasByok && !hasGem && !hasOth) {
+      pool = 'byok';
+      weeklyPct = null;
+      fiveHourPct = null;
+    } else if (hasOth && !hasGem && !hasByok) {
+      pool = 'other';
+      weeklyPct = round((entry.otherQu / otherLimits.weeklyLimitQu) * 100, 2);
+      fiveHourPct = round((entry.otherQu / otherLimits.fiveHourLimitQu) * 100, 2);
+    } else if (hasGem && !hasOth && !hasByok) {
+      pool = 'gemini';
+      weeklyPct = round((entry.geminiQu / geminiLimits.weeklyLimitQu) * 100, 2);
+      fiveHourPct = round((entry.geminiQu / geminiLimits.fiveHourLimitQu) * 100, 2);
+    } else {
+      pool = 'mixed';
+      // Subscription % strictly excludes BYOK traffic
       weeklyPct = round(
         Math.max(
           (entry.geminiQu / geminiLimits.weeklyLimitQu) * 100,
@@ -608,9 +1030,6 @@ function buildConversationList(events, metadata, geminiLimits, otherLimits, tzCt
         ),
         2
       );
-    } else {
-      weeklyPct = round((entry.qu / geminiLimits.weeklyLimitQu) * 100, 2);
-      fiveHourPct = round((entry.qu / geminiLimits.fiveHourLimitQu) * 100, 2);
     }
     list.push({
       id: entry.id,
@@ -628,20 +1047,81 @@ function buildConversationList(events, metadata, geminiLimits, otherLimits, tzCt
     });
   }
 
-  list.sort((a, b) => b.qu - a.qu);
+  if (isByokView) {
+    list.sort((a, b) => b.totalTokens - a.totalTokens || b.qu - a.qu);
+  } else {
+    list.sort((a, b) => b.qu - a.qu || b.totalTokens - a.totalTokens);
+  }
   return list.slice(0, limit);
 }
 
-function buildModelBreakdown(events, totalQu, geminiWeeklyLimitQu, otherWeeklyLimitQu = geminiWeeklyLimitQu) {
+function buildModelBreakdown(
+  events,
+  totalQu,
+  totalTokens,
+  geminiWeeklyLimitQu,
+  otherWeeklyLimitQu = geminiWeeklyLimitQu,
+  resolver = null,
+  isByokView = false,
+  poolCodes = null,
+  fixedCode = -1,
+  modelMetaMap = null
+) {
   const byModel = new Map();
+  const hasPrecomputedPool = Boolean(poolCodes || fixedCode >= 0);
+
   for (let i = 0; i < events.length; i += 1) {
     const ev = events[i];
+    let code;
+    let res = null;
+    if (hasPrecomputedPool) {
+      code = poolCodes ? poolCodes[i] : fixedCode;
+    } else {
+      res = resolver
+        ? resolver.resolve(ev.model, ev)
+        : (() => {
+            const auto = classifyModelAuto(ev.model, 'other');
+            return {
+              pool: auto.pool,
+              autoPool: auto.pool,
+              matchSource: auto.matchSource,
+              confidence: auto.confidence,
+              needsReview: auto.needsReview,
+              overridden: false,
+            };
+          })();
+      if (res.pool === 'ignored') continue;
+      code = res.pool === 'byok' ? 2 : res.pool === 'other' ? 1 : 0;
+    }
+
     let m = byModel.get(ev.model);
     if (!m) {
+      const meta = modelMetaMap ? modelMetaMap.get(ev.model) : null;
+      const initRes =
+        res ||
+        meta ||
+        (resolver
+          ? resolver.resolve(ev.model, ev)
+          : (() => {
+              const auto = classifyModelAuto(ev.model, 'other');
+              return {
+                pool: auto.pool,
+                autoPool: auto.pool,
+                matchSource: auto.matchSource,
+                confidence: auto.confidence,
+                needsReview: auto.needsReview,
+                overridden: false,
+              };
+            })());
       m = {
         id: ev.model,
         family: ev.family,
-        pool: ev.pool || classifyQuotaPool(ev.model),
+        pool: code === 2 ? 'byok' : code === 1 ? 'other' : 'gemini',
+        autoPool: initRes.autoPool,
+        matchSource: initRes.matchSource,
+        confidence: initRes.confidence || 'high',
+        needsReview: Boolean(initRes.needsReview),
+        overridden: Boolean(initRes.overridden),
         label: formatModelLabel(ev.model),
         weight: ev.weight,
         steps: 0,
@@ -650,25 +1130,69 @@ function buildModelBreakdown(events, totalQu, geminiWeeklyLimitQu, otherWeeklyLi
         outputTokens: 0,
         totalTokens: 0,
         qu: 0,
+        geminiQu: 0,
+        otherQu: 0,
+        byokQu: 0,
+        geminiSteps: 0,
+        otherSteps: 0,
+        byokSteps: 0,
       };
       byModel.set(ev.model, m);
+    } else if (res && res.overridden && !m.overridden) {
+      m.overridden = true;
+      m.matchSource = res.matchSource;
+      m.confidence = res.confidence;
+      m.needsReview = false;
     }
+
     m.steps += ev.steps;
     m.inputTokens += ev.inputTokens;
     m.cacheReadTokens += ev.cacheReadTokens;
     m.outputTokens += ev.outputTokens;
     m.totalTokens += ev.totalTokens;
     m.qu += ev.qu;
+    if (code === 2) {
+      m.byokQu += ev.qu;
+      m.byokSteps += ev.steps;
+    } else if (code === 1) {
+      m.otherQu += ev.qu;
+      m.otherSteps += ev.steps;
+    } else {
+      m.geminiQu += ev.qu;
+      m.geminiSteps += ev.steps;
+    }
   }
 
   const models = [];
   for (const m of byModel.values()) {
+    // Pick dominant pool if a model was split across dir/time rules
+    let effectivePool = m.pool;
+    if (
+      (m.geminiSteps > 0 ? 1 : 0) + (m.otherSteps > 0 ? 1 : 0) + (m.byokSteps > 0 ? 1 : 0) > 1
+    ) {
+      if (m.byokSteps >= m.geminiSteps && m.byokSteps >= m.otherSteps) effectivePool = 'byok';
+      else if (m.otherSteps >= m.geminiSteps) effectivePool = 'other';
+      else effectivePool = 'gemini';
+    }
     const denom = m.inputTokens + m.cacheReadTokens;
-    const poolWeeklyLimit = m.pool === 'other' ? otherWeeklyLimitQu : geminiWeeklyLimitQu;
+    let weeklyPct;
+    if (effectivePool === 'byok') {
+      weeklyPct = null;
+    } else if (effectivePool === 'other') {
+      weeklyPct = round((m.otherQu / otherWeeklyLimitQu) * 100, 2);
+    } else {
+      weeklyPct = round((m.geminiQu / geminiWeeklyLimitQu) * 100, 2);
+    }
+
     models.push({
       id: m.id,
       family: m.family,
-      pool: m.pool,
+      pool: effectivePool,
+      autoPool: m.autoPool,
+      matchSource: m.matchSource,
+      confidence: m.confidence,
+      needsReview: m.needsReview,
+      overridden: m.overridden,
       label: m.label,
       weight: m.weight,
       steps: m.steps,
@@ -678,15 +1202,28 @@ function buildModelBreakdown(events, totalQu, geminiWeeklyLimitQu, otherWeeklyLi
       totalTokens: m.totalTokens,
       qu: round(m.qu, 3),
       sharePct: totalQu > 0 ? round((m.qu / totalQu) * 100, 2) : 0,
-      weeklyPct: round((m.qu / poolWeeklyLimit) * 100, 2),
+      tokenSharePct: totalTokens > 0 ? round((m.totalTokens / totalTokens) * 100, 2) : 0,
+      weeklyPct,
       cacheHitRate: denom > 0 ? round((m.cacheReadTokens / denom) * 100, 2) : 0,
     });
   }
-  models.sort((a, b) => b.qu - a.qu);
+  if (isByokView) {
+    models.sort((a, b) => b.totalTokens - a.totalTokens || b.qu - a.qu);
+  } else {
+    models.sort((a, b) => b.qu - a.qu || b.totalTokens - a.totalTokens);
+  }
   return models;
 }
 
-export function getEffectiveLimits(allEvents, settings, precomputedPeaks = null, pool = 'gemini') {
+export function getEffectiveLimits(allEvents, settings, precomputedPeaks = null, pool = 'gemini', resolver = null) {
+  if (pool !== 'gemini' && pool !== 'other') {
+    return {
+      fiveHourLimitQu: null,
+      weeklyLimitQu: null,
+      allPeak5hQu: 0,
+      allPeak7dQu: 0,
+    };
+  }
   const isOther = pool === 'other';
   const defaultFh = isOther ? OTHER_PLAN_PRESETS.pro.fiveHourLimitQu : PLAN_PRESETS.pro.fiveHourLimitQu;
   const defaultWk = isOther ? OTHER_PLAN_PRESETS.pro.weeklyLimitQu : PLAN_PRESETS.pro.weeklyLimitQu;
@@ -699,10 +1236,17 @@ export function getEffectiveLimits(allEvents, settings, precomputedPeaks = null,
   let allPeak7dQu = precomputedPeaks?.peaks7d?.peakQu ?? 0;
 
   if (settings.planPreset === 'auto') {
-    const poolEvents =
-      precomputedPeaks?.peaks5h && precomputedPeaks?.peaks7d
-        ? allEvents
-        : allEvents.filter((ev) => (ev.pool || classifyQuotaPool(ev.model)) === pool);
+    let poolEvents = allEvents;
+    if (!(precomputedPeaks?.peaks5h && precomputedPeaks?.peaks7d)) {
+      const r = resolver || createPoolResolver(settings);
+      poolEvents = [];
+      for (let i = 0; i < allEvents.length; i += 1) {
+        const ev = allEvents[i];
+        if (r.resolve(ev.model, ev).pool === pool) {
+          poolEvents.push(ev);
+        }
+      }
+    }
     const peaks5h = precomputedPeaks?.peaks5h || computeSlidingWindowPeaks(poolEvents, FIVE_HOUR_MS, null);
     const peaks7d = precomputedPeaks?.peaks7d || computeSlidingWindowPeaks(poolEvents, SEVEN_DAYS_MS, null);
     allPeak5hQu = peaks5h.peakQu;
@@ -779,7 +1323,9 @@ function computePoolSummary(poolId, poolEvents, limits, settings, tzCtx, nowMs, 
     weeklyMode === 'fixedWeekly'
       ? Math.max(1, Math.min(7, (nowMs - weeklyStartMs) / DAY_MS))
       : 7;
+  const wkTotalTokens = wkInput + wkCache + wkOutput;
   const dailyAverageQu = round(wkQu / elapsedDays, 3);
+  const dailyAverageTokens = Math.round(wkTotalTokens / elapsedDays);
   const dailyAveragePct = round((dailyAverageQu / wkLimit) * 100, 2);
   const projected7dPct = round(dailyAveragePct * 7, 2);
   const nextResetAt =
@@ -795,6 +1341,7 @@ function computePoolSummary(poolId, poolEvents, limits, settings, tzCtx, nowMs, 
   return {
     id: poolId,
     label: poolId === 'gemini' ? 'Gemini 额度池' : '其他模型池 (Claude / GPT)',
+    isSubscription: true,
     fiveHour: {
       usedQu: round(fhQu, 3),
       limitQu: fhLimit,
@@ -820,8 +1367,9 @@ function computePoolSummary(poolId, poolEvents, limits, settings, tzCtx, nowMs, 
       inputTokens: wkInput,
       cacheReadTokens: wkCache,
       outputTokens: wkOutput,
-      totalTokens: wkInput + wkCache + wkOutput,
+      totalTokens: wkTotalTokens,
       dailyAverageQu,
+      dailyAverageTokens,
       dailyAveragePct,
       projected7dPct,
       peakHistoricalQu: peaks7d.peakQu,
@@ -849,10 +1397,119 @@ function computePoolSummary(poolId, poolEvents, limits, settings, tzCtx, nowMs, 
   };
 }
 
+function computeByokPoolSummary(byokEvents, tzCtx, nowMs, winMeta) {
+  const { fiveHourStartMs, fiveHourEndMs, weeklyStartMs, weeklyEndMs, weeklyMode, todayDate } = winMeta;
+
+  let fhQu = 0, fhSteps = 0, fhInput = 0, fhCache = 0, fhOutput = 0;
+  let wkQu = 0, wkSteps = 0, wkInput = 0, wkCache = 0, wkOutput = 0;
+  let tdQu = 0, tdSteps = 0, tdInput = 0, tdCache = 0, tdOutput = 0;
+  let totalSteps = 0, totalInput = 0, totalCache = 0, totalOutput = 0, totalQu = 0;
+  const activeDates = new Set();
+
+  for (let i = 0; i < byokEvents.length; i += 1) {
+    const ev = byokEvents[i];
+    totalSteps += ev.steps;
+    totalInput += ev.inputTokens;
+    totalCache += ev.cacheReadTokens;
+    totalOutput += ev.outputTokens;
+    totalQu += ev.qu;
+
+    if (ev.tsMs >= fiveHourStartMs && ev.tsMs <= fiveHourEndMs) {
+      fhQu += ev.qu;
+      fhSteps += ev.steps;
+      fhInput += ev.inputTokens;
+      fhCache += ev.cacheReadTokens;
+      fhOutput += ev.outputTokens;
+    }
+    if (ev.tsMs >= weeklyStartMs && ev.tsMs <= weeklyEndMs) {
+      wkQu += ev.qu;
+      wkSteps += ev.steps;
+      wkInput += ev.inputTokens;
+      wkCache += ev.cacheReadTokens;
+      wkOutput += ev.outputTokens;
+    }
+    const dateStr = getLocalDateStr(ev.tsMs, tzCtx);
+    activeDates.add(dateStr);
+    if (dateStr === todayDate) {
+      tdQu += ev.qu;
+      tdSteps += ev.steps;
+      tdInput += ev.inputTokens;
+      tdCache += ev.cacheReadTokens;
+      tdOutput += ev.outputTokens;
+    }
+  }
+
+  const elapsedDays =
+    weeklyMode === 'fixedWeekly'
+      ? Math.max(1, Math.min(7, (nowMs - weeklyStartMs) / DAY_MS))
+      : 7;
+  const wkTotalTokens = wkInput + wkCache + wkOutput;
+  const cacheDenom = totalInput + totalCache;
+
+  return {
+    id: 'byok',
+    label: '自接 API / BYOK',
+    isSubscription: false,
+    fiveHour: {
+      usedQu: round(fhQu, 3),
+      limitQu: null,
+      usedPct: null,
+      remainingPct: null,
+      steps: fhSteps,
+      inputTokens: fhInput,
+      cacheReadTokens: fhCache,
+      outputTokens: fhOutput,
+      totalTokens: fhInput + fhCache + fhOutput,
+      nextRecoveryInSeconds: 0,
+      nextRecoveryAt: null,
+      peakHistoricalQu: null,
+      peakHistoricalAt: null,
+    },
+    weekly: {
+      mode: weeklyMode,
+      usedQu: round(wkQu, 3),
+      limitQu: null,
+      usedPct: null,
+      remainingPct: null,
+      steps: wkSteps,
+      inputTokens: wkInput,
+      cacheReadTokens: wkCache,
+      outputTokens: wkOutput,
+      totalTokens: wkTotalTokens,
+      dailyAverageQu: round(wkQu / elapsedDays, 3),
+      dailyAverageTokens: Math.round(wkTotalTokens / elapsedDays),
+      dailyAveragePct: null,
+      projected7dPct: null,
+      peakHistoricalQu: null,
+      peakHistoricalAt: null,
+      nextResetAt: null,
+    },
+    today: {
+      date: todayDate,
+      qu: round(tdQu, 3),
+      weeklyPct: null,
+      fiveHourPct: null,
+      peakFiveHourPct: null,
+      steps: tdSteps,
+      totalTokens: tdInput + tdCache + tdOutput,
+    },
+    totals: {
+      activeDays: activeDates.size,
+      steps: totalSteps,
+      totalTokens: totalInput + totalCache + totalOutput,
+      totalQu: round(totalQu, 3),
+      cacheHitRate: cacheDenom > 0 ? round((totalCache / cacheDenom) * 100, 2) : 0,
+    },
+    calibratedFiveHour: false,
+    calibratedWeekly: false,
+  };
+}
+
 export function computeCalibrationMetrics(parsedData, settings, nowMs = Date.now(), needPeaks = false, pool = 'gemini') {
   const tzCtx = getTzContext(settings.timezone);
   const tz = tzCtx.tz;
   const allEvents = getFlattenedEvents(parsedData, settings);
+  const resolver = createPoolResolver(settings);
 
   const fiveHourStartMs = nowMs - FIVE_HOUR_MS;
   const weeklyMode = settings.weeklyMode === 'fixedWeekly' ? 'fixedWeekly' : 'rolling7d';
@@ -873,13 +1530,14 @@ export function computeCalibrationMetrics(parsedData, settings, nowMs = Date.now
   for (let i = startIdx; i < allEvents.length; i += 1) {
     const ev = allEvents[i];
     if (ev.tsMs > nowMs && ev.tsMs > weeklyEndMs) break;
-    const isOther = (ev.pool || classifyQuotaPool(ev.model)) === 'other';
+    const evPool = resolver.resolve(ev.model, ev).pool;
+    if (evPool !== 'gemini' && evPool !== 'other') continue;
     if (ev.tsMs >= fiveHourStartMs && ev.tsMs <= nowMs) {
-      if (isOther) othFh += ev.qu;
+      if (evPool === 'other') othFh += ev.qu;
       else gemFh += ev.qu;
     }
     if (ev.tsMs >= weeklyStartMs && ev.tsMs <= weeklyEndMs) {
-      if (isOther) othWk += ev.qu;
+      if (evPool === 'other') othWk += ev.qu;
       else gemWk += ev.qu;
     }
   }
@@ -887,8 +1545,14 @@ export function computeCalibrationMetrics(parsedData, settings, nowMs = Date.now
   let gemPeak5h = 0, gemPeak7d = 0;
   let othPeak5h = 0, othPeak7d = 0;
   if (needPeaks) {
-    const gemEvents = allEvents.filter((ev) => (ev.pool || classifyQuotaPool(ev.model)) !== 'other');
-    const othEvents = allEvents.filter((ev) => (ev.pool || classifyQuotaPool(ev.model)) === 'other');
+    const gemEvents = [];
+    const othEvents = [];
+    for (let i = 0; i < allEvents.length; i += 1) {
+      const ev = allEvents[i];
+      const evPool = resolver.resolve(ev.model, ev).pool;
+      if (evPool === 'gemini') gemEvents.push(ev);
+      else if (evPool === 'other') othEvents.push(ev);
+    }
     gemPeak5h = computeSlidingWindowPeaks(gemEvents, FIVE_HOUR_MS, null).peakQu;
     gemPeak7d = computeSlidingWindowPeaks(gemEvents, SEVEN_DAYS_MS, null).peakQu;
     othPeak5h = computeSlidingWindowPeaks(othEvents, FIVE_HOUR_MS, null).peakQu;
@@ -917,6 +1581,20 @@ export function computeCalibrationMetrics(parsedData, settings, nowMs = Date.now
   };
 }
 
+function hasRoutingTargetingByok(routing) {
+  for (const val of Object.values(routing.modelOverrides)) {
+    if (val === 'byok') return true;
+  }
+  for (const val of Object.values(routing.dirDefaults)) {
+    if (val === 'byok') return true;
+  }
+  for (let i = 0; i < routing.rules.length; i += 1) {
+    const r = routing.rules[i];
+    if (r.enabled !== false && r.pool === 'byok') return true;
+  }
+  return false;
+}
+
 export function buildDashboardPayload(parsedData, settings, options = {}) {
   const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
   const tz = isValidTimezone(options.timezone)
@@ -925,21 +1603,130 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
       ? settings.timezone
       : 'UTC';
   const tzCtx = getTzContext(tz);
-  const poolFilter = options.pool === 'gemini' || options.pool === 'other' ? options.pool : 'all';
+  const poolFilter =
+    options.pool === 'gemini' || options.pool === 'other' || options.pool === 'byok'
+      ? options.pool
+      : 'all';
   let modelFilter = options.model && options.model !== 'all' ? String(options.model) : 'all';
 
-  if (modelFilter !== 'all' && poolFilter !== 'all' && classifyQuotaPool(modelFilter) !== poolFilter) {
-    modelFilter = 'all';
-  }
-
+  const resolver = createPoolResolver(settings);
+  const routing = resolver.routing;
   const allEvents = getFlattenedEvents(parsedData, settings);
+
+  // Single O(N) partition pass: separates gemini/other/byok, skips ignored, and tracks allModels for routingMeta
   const geminiEvents = [];
   const otherEvents = [];
+  const byokEvents = [];
+  const activeEvents = [];
+  const activePoolCodes = []; // 0=gemini, 1=other, 2=byok
+  const allModelStats = new Map();
+  let ignoredCount = 0;
+  let byokTotalSteps = 0;
+
   for (let i = 0; i < allEvents.length; i += 1) {
     const ev = allEvents[i];
-    if ((ev.pool || classifyQuotaPool(ev.model)) === 'other') otherEvents.push(ev);
-    else geminiEvents.push(ev);
+    const res = resolver.resolve(ev.model, ev);
+    let ms = allModelStats.get(ev.model);
+    if (!ms) {
+      ms = {
+        id: ev.model,
+        label: formatModelLabel(ev.model),
+        pool: res.pool,
+        autoPool: res.autoPool,
+        matchSource: res.matchSource,
+        confidence: res.confidence,
+        overridden: res.overridden,
+        needsReview: res.needsReview,
+        steps: 0,
+        totalTokens: 0,
+        poolSteps: { gemini: 0, other: 0, byok: 0, ignored: 0 },
+      };
+      allModelStats.set(ev.model, ms);
+    } else if (res.overridden && !ms.overridden) {
+      ms.overridden = true;
+      ms.matchSource = res.matchSource;
+      ms.confidence = res.confidence;
+      ms.needsReview = false;
+    }
+    ms.steps += ev.steps;
+    ms.totalTokens += ev.totalTokens;
+    ms.poolSteps[res.pool] = (ms.poolSteps[res.pool] || 0) + ev.steps;
+
+    if (res.pool === 'ignored') {
+      ignoredCount += ev.steps;
+      continue;
+    }
+    if (res.pool === 'byok') {
+      byokEvents.push(ev);
+      activeEvents.push(ev);
+      activePoolCodes.push(2);
+      byokTotalSteps += ev.steps;
+    } else if (res.pool === 'other') {
+      otherEvents.push(ev);
+      activeEvents.push(ev);
+      activePoolCodes.push(1);
+    } else {
+      geminiEvents.push(ev);
+      activeEvents.push(ev);
+      activePoolCodes.push(0);
+    }
   }
+
+  const allModels = [];
+  const unreviewedModels = [];
+  for (const ms of allModelStats.values()) {
+    // Dominant pool if split across dir/time rules
+    let domPool = ms.pool;
+    let maxS = -1;
+    for (const p of ROUTING_TARGETS) {
+      const s = ms.poolSteps[p] || 0;
+      if (s > maxS) {
+        maxS = s;
+        domPool = p;
+      }
+    }
+    const item = {
+      id: ms.id,
+      label: ms.label,
+      pool: domPool,
+      autoPool: ms.autoPool,
+      matchSource: ms.matchSource,
+      overridden: ms.overridden,
+      needsReview: ms.needsReview,
+      steps: ms.steps,
+      totalTokens: ms.totalTokens,
+    };
+    allModels.push(item);
+    if (item.needsReview) {
+      unreviewedModels.push({
+        id: item.id,
+        label: item.label,
+        pool: item.pool,
+        autoPool: item.autoPool,
+        matchSource: item.matchSource,
+        steps: item.steps,
+        totalTokens: item.totalTokens,
+      });
+    }
+  }
+  allModels.sort((a, b) => b.totalTokens - a.totalTokens || b.steps - a.steps);
+  unreviewedModels.sort((a, b) => b.totalTokens - a.totalTokens || b.steps - a.steps);
+
+  const detectedDirs = (Array.isArray(parsedData.detectedDirs) ? parsedData.detectedDirs : []).map((d) => ({
+    tag: d.tag,
+    fileCount: d.fileCount || 0,
+    eventCount: d.eventCount || 0,
+    effectiveDefault: resolver.dirDefaultMap.get(String(d.tag || '').toLowerCase()) || 'auto',
+  }));
+
+  const hasByokActivity = byokTotalSteps > 0 || hasRoutingTargetingByok(routing);
+  const routingMeta = {
+    hasByokActivity,
+    unreviewedModels,
+    allModels,
+    ignoredCount,
+    detectedDirs,
+  };
 
   const todayDate = getLocalDateStr(nowMs, tzCtx);
   const fiveHourStartMs = nowMs - FIVE_HOUR_MS;
@@ -950,7 +1737,7 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
   let weeklyStartMs = nowMs - SEVEN_DAYS_MS;
   let weeklyEndMs = nowMs;
   let weeklyNextResetAt = null;
-  let dailySeriesDates = [];
+  const dailySeriesDates = [];
 
   if (weeklyMode === 'fixedWeekly') {
     const fw = computeFixedWeeklyWindow(
@@ -971,6 +1758,7 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
     }
   }
 
+  // Sliding-window peak scans run ONLY on subscription pools (NEVER on byokEvents)
   const geminiPeaks5h = computeSlidingWindowPeaks(geminiEvents, FIVE_HOUR_MS, tzCtx);
   const geminiPeaks7d = computeSlidingWindowPeaks(geminiEvents, SEVEN_DAYS_MS, null);
   const otherPeaks5h = computeSlidingWindowPeaks(otherEvents, FIVE_HOUR_MS, tzCtx);
@@ -979,8 +1767,8 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
   const geminiPeakBundle = { peaks5h: geminiPeaks5h, peaks7d: geminiPeaks7d };
   const otherPeakBundle = { peaks5h: otherPeaks5h, peaks7d: otherPeaks7d };
 
-  const geminiLimits = getEffectiveLimits(geminiEvents, settings, geminiPeakBundle, 'gemini');
-  const otherLimits = getEffectiveLimits(otherEvents, settings, otherPeakBundle, 'other');
+  const geminiLimits = getEffectiveLimits(geminiEvents, settings, geminiPeakBundle, 'gemini', resolver);
+  const otherLimits = getEffectiveLimits(otherEvents, settings, otherPeakBundle, 'other', resolver);
 
   const winMeta = {
     fiveHourStartMs,
@@ -994,10 +1782,17 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
   const pools = {
     gemini: computePoolSummary('gemini', geminiEvents, geminiLimits, settings, tzCtx, nowMs, winMeta, geminiPeakBundle),
     other: computePoolSummary('other', otherEvents, otherLimits, settings, tzCtx, nowMs, winMeta, otherPeakBundle),
+    byok: computeByokPoolSummary(byokEvents, tzCtx, nowMs, winMeta),
   };
 
   const poolEvents =
-    poolFilter === 'gemini' ? geminiEvents : poolFilter === 'other' ? otherEvents : allEvents;
+    poolFilter === 'gemini'
+      ? geminiEvents
+      : poolFilter === 'other'
+        ? otherEvents
+        : poolFilter === 'byok'
+          ? byokEvents
+          : activeEvents;
 
   // Available models from current pool scope
   const modelSummaryMap = new Map();
@@ -1005,6 +1800,14 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
   let poolTotalSteps = 0;
   for (let i = 0; i < poolEvents.length; i += 1) {
     const ev = poolEvents[i];
+    const evPool =
+      poolFilter === 'all'
+        ? activePoolCodes[i] === 2
+          ? 'byok'
+          : activePoolCodes[i] === 1
+            ? 'other'
+            : 'gemini'
+        : poolFilter;
     poolTotalQu += ev.qu;
     poolTotalSteps += ev.steps;
     let entry = modelSummaryMap.get(ev.model);
@@ -1013,22 +1816,40 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
         id: ev.model,
         label: formatModelLabel(ev.model),
         family: ev.family,
-        pool: ev.pool || classifyQuotaPool(ev.model),
+        pool: evPool,
         weight: ev.weight,
         steps: 0,
         qu: 0,
+        totalTokens: 0,
       };
       modelSummaryMap.set(ev.model, entry);
     }
     entry.steps += ev.steps;
     entry.qu += ev.qu;
+    entry.totalTokens += ev.totalTokens;
   }
+
+  if (
+    modelFilter !== 'all' &&
+    poolFilter !== 'all' &&
+    !modelSummaryMap.has(modelFilter) &&
+    resolver.resolve(modelFilter).pool !== poolFilter
+  ) {
+    modelFilter = 'all';
+  }
+
   const modelListSorted = [...modelSummaryMap.values()]
     .map((m) => ({ ...m, qu: round(m.qu, 3) }))
-    .sort((a, b) => b.qu - a.qu);
+    .sort((a, b) => (poolFilter === 'byok' ? b.totalTokens - a.totalTokens : b.qu - a.qu));
 
   const allOptionLabel =
-    poolFilter === 'gemini' ? '全部 Gemini 模型' : poolFilter === 'other' ? '全部其他模型' : '全部模型';
+    poolFilter === 'gemini'
+      ? '全部 Gemini 模型'
+      : poolFilter === 'other'
+        ? '全部其他模型'
+        : poolFilter === 'byok'
+          ? '全部自接 API 模型'
+          : '全部模型';
   const availableModels = [
     {
       id: 'all',
@@ -1042,23 +1863,63 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
     ...modelListSorted,
   ];
 
-  // Filtered events
-  const events =
-    modelFilter === 'all' ? poolEvents : poolEvents.filter((ev) => ev.model === modelFilter);
+  // Filtered events and parallel pool codes (0=gemini, 1=other, 2=byok)
+  let events;
+  let eventPoolCodes;
+  if (modelFilter === 'all') {
+    events = poolEvents;
+    eventPoolCodes = poolFilter === 'all' ? activePoolCodes : null;
+  } else {
+    events = [];
+    eventPoolCodes = poolFilter === 'all' ? [] : null;
+    for (let i = 0; i < poolEvents.length; i += 1) {
+      if (poolEvents[i].model === modelFilter) {
+        events.push(poolEvents[i]);
+        if (eventPoolCodes) eventPoolCodes.push(activePoolCodes[i]);
+      }
+    }
+  }
 
   const isAllView = poolFilter === 'all' && modelFilter === 'all';
-  const activeLimitPool =
-    poolFilter === 'other' || (modelFilter !== 'all' && classifyQuotaPool(modelFilter) === 'other')
-      ? 'other'
-      : 'gemini';
-  const activeLimits = activeLimitPool === 'other' ? otherLimits : geminiLimits;
-  const fiveHourLimitQu = activeLimits.fiveHourLimitQu;
-  const weeklyLimitQu = activeLimits.weeklyLimitQu;
+  let activeLimitPool = 'gemini';
+  if (poolFilter === 'byok') {
+    activeLimitPool = 'byok';
+  } else if (poolFilter === 'other') {
+    activeLimitPool = 'other';
+  } else if (poolFilter === 'gemini') {
+    activeLimitPool = 'gemini';
+  } else if (modelFilter !== 'all') {
+    if (eventPoolCodes && eventPoolCodes.length > 0) {
+      let hasG = false;
+      let hasO = false;
+      let hasB = false;
+      for (let i = 0; i < eventPoolCodes.length; i += 1) {
+        if (eventPoolCodes[i] === 0) hasG = true;
+        else if (eventPoolCodes[i] === 1) hasO = true;
+        else hasB = true;
+      }
+      if (hasB && !hasG && !hasO) activeLimitPool = 'byok';
+      else if (hasO && !hasG) activeLimitPool = 'other';
+      else activeLimitPool = 'gemini';
+    } else {
+      const rp = resolver.resolve(modelFilter).pool;
+      activeLimitPool = rp === 'byok' ? 'byok' : rp === 'other' ? 'other' : 'gemini';
+    }
+  }
 
-  // Reuse precomputed sliding window peaks whenever possible
+  const isByokView = activeLimitPool === 'byok';
+  const activePoolCode = activeLimitPool === 'other' ? 1 : 0;
+  const activeLimits = isByokView ? null : activeLimitPool === 'other' ? otherLimits : geminiLimits;
+  const fiveHourLimitQu = activeLimits ? activeLimits.fiveHourLimitQu : null;
+  const weeklyLimitQu = activeLimits ? activeLimits.weeklyLimitQu : null;
+
+  // Reuse precomputed sliding window peaks whenever possible; NEVER run sliding window on BYOK
   let peaks5h;
   let peaks7d;
-  if (modelFilter === 'all' && poolFilter === 'gemini') {
+  if (isByokView) {
+    peaks5h = { peakQu: null, peakAt: null, peakByDate: null };
+    peaks7d = { peakQu: null, peakAt: null, peakByDate: null };
+  } else if (modelFilter === 'all' && poolFilter === 'gemini') {
     peaks5h = geminiPeaks5h;
     peaks7d = geminiPeaks7d;
   } else if (modelFilter === 'all' && poolFilter === 'other') {
@@ -1072,12 +1933,20 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
       peaks5h = otherPeaks5h;
       peaks7d = otherPeaks7d;
     } else {
-      peaks5h = computeSlidingWindowPeaks(events, FIVE_HOUR_MS, null);
-      peaks7d = computeSlidingWindowPeaks(events, SEVEN_DAYS_MS, null);
+      const subEvents =
+        byokEvents.length === 0
+          ? events
+          : events.filter((_, idx) => eventPoolCodes[idx] !== 2);
+      peaks5h = computeSlidingWindowPeaks(subEvents, FIVE_HOUR_MS, null);
+      peaks7d = computeSlidingWindowPeaks(subEvents, SEVEN_DAYS_MS, null);
     }
   } else {
-    peaks5h = computeSlidingWindowPeaks(events, FIVE_HOUR_MS, tzCtx);
-    peaks7d = computeSlidingWindowPeaks(events, SEVEN_DAYS_MS, null);
+    const subEvents =
+      eventPoolCodes
+        ? events.filter((_, idx) => eventPoolCodes[idx] === activePoolCode)
+        : events;
+    peaks5h = computeSlidingWindowPeaks(subEvents, FIVE_HOUR_MS, tzCtx);
+    peaks7d = computeSlidingWindowPeaks(subEvents, SEVEN_DAYS_MS, null);
   }
 
   // 5-hour current window
@@ -1091,12 +1960,16 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
       qu: 0,
       geminiQu: 0,
       otherQu: 0,
-      pct: 0,
+      byokQu: 0,
+      pct: isByokView ? null : 0,
       steps: 0,
+      totalTokens: 0,
     };
   });
 
   let fhQu = 0;
+  let fhGemQu = 0;
+  let fhOthQu = 0;
   let fhSteps = 0;
   let fhInput = 0;
   let fhCache = 0;
@@ -1105,10 +1978,22 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
 
   const dailySeriesMap = new Map();
   for (const d of dailySeriesDates) {
-    dailySeriesMap.set(d, { date: d, label: d.slice(5), qu: 0, geminiQu: 0, otherQu: 0, pct: 0, steps: 0 });
+    dailySeriesMap.set(d, {
+      date: d,
+      label: d.slice(5),
+      qu: 0,
+      geminiQu: 0,
+      otherQu: 0,
+      byokQu: 0,
+      pct: isByokView ? null : 0,
+      steps: 0,
+      totalTokens: 0,
+    });
   }
 
   let wkQu = 0;
+  let wkGemQu = 0;
+  let wkOthQu = 0;
   let wkSteps = 0;
   let wkInput = 0;
   let wkCache = 0;
@@ -1117,6 +2002,7 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
 
   const dayMap = new Map();
   const last7dEvents = [];
+  const last7dPoolCodes = eventPoolCodes ? [] : null;
   const last7dCutoffMs = nowMs - SEVEN_DAYS_MS;
 
   let totalSteps = 0;
@@ -1125,9 +2011,11 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
   let totalOutput = 0;
   let totalQu = 0;
 
+  const fixedCode = poolFilter === 'byok' ? 2 : poolFilter === 'other' ? 1 : 0;
+
   for (let i = 0; i < events.length; i += 1) {
     const ev = events[i];
-    const isOtherEv = (ev.pool || classifyQuotaPool(ev.model)) === 'other';
+    const code = eventPoolCodes ? eventPoolCodes[i] : fixedCode;
     totalSteps += ev.steps;
     totalInput += ev.inputTokens;
     totalCache += ev.cacheReadTokens;
@@ -1136,27 +2024,38 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
 
     if (ev.tsMs >= last7dCutoffMs && ev.tsMs <= nowMs) {
       last7dEvents.push(ev);
+      if (last7dPoolCodes) last7dPoolCodes.push(code);
     }
 
     // 5-hour current window
     if (ev.tsMs >= fiveHourStartMs && ev.tsMs <= fiveHourEndMs) {
-      if (fhEarliestTs === null) fhEarliestTs = ev.tsMs;
+      if (fhEarliestTs === null && (isAllView ? code !== 2 : !isByokView && code === activePoolCode)) {
+        fhEarliestTs = ev.tsMs;
+      }
       fhQu += ev.qu;
+      if (code === 0) fhGemQu += ev.qu;
+      else if (code === 1) fhOthQu += ev.qu;
       fhSteps += ev.steps;
       fhInput += ev.inputTokens;
       fhCache += ev.cacheReadTokens;
       fhOutput += ev.outputTokens;
       const bIdx = Math.min(bucketCount - 1, Math.max(0, Math.floor((ev.tsMs - fiveHourStartMs) / bucketMs)));
       buckets[bIdx].qu += ev.qu;
-      if (isOtherEv) buckets[bIdx].otherQu += ev.qu;
+      if (code === 2) buckets[bIdx].byokQu += ev.qu;
+      else if (code === 1) buckets[bIdx].otherQu += ev.qu;
       else buckets[bIdx].geminiQu += ev.qu;
       buckets[bIdx].steps += ev.steps;
+      buckets[bIdx].totalTokens += ev.totalTokens;
     }
 
     // Weekly window
     if (ev.tsMs >= weeklyStartMs && ev.tsMs <= weeklyEndMs) {
-      if (wkEarliestTs === null) wkEarliestTs = ev.tsMs;
+      if (wkEarliestTs === null && (isAllView ? code !== 2 : !isByokView && code === activePoolCode)) {
+        wkEarliestTs = ev.tsMs;
+      }
       wkQu += ev.qu;
+      if (code === 0) wkGemQu += ev.qu;
+      else if (code === 1) wkOthQu += ev.qu;
       wkSteps += ev.steps;
       wkInput += ev.inputTokens;
       wkCache += ev.cacheReadTokens;
@@ -1178,6 +2077,7 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
         qu: 0,
         geminiQu: 0,
         otherQu: 0,
+        byokQu: 0,
       };
       dayMap.set(lp.date, day);
     }
@@ -1187,15 +2087,18 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
     day.outputTokens += ev.outputTokens;
     day.totalTokens += ev.totalTokens;
     day.qu += ev.qu;
-    if (isOtherEv) day.otherQu += ev.qu;
+    if (code === 2) day.byokQu += ev.qu;
+    else if (code === 1) day.otherQu += ev.qu;
     else day.geminiQu += ev.qu;
 
     const ds = dailySeriesMap.get(lp.date);
     if (ds) {
       ds.qu += ev.qu;
-      if (isOtherEv) ds.otherQu += ev.qu;
+      if (code === 2) ds.byokQu += ev.qu;
+      else if (code === 1) ds.otherQu += ev.qu;
       else ds.geminiQu += ev.qu;
       ds.steps += ev.steps;
+      ds.totalTokens += ev.totalTokens;
     }
   }
 
@@ -1203,65 +2106,155 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
     const b = buckets[i];
     const bGemQu = b.geminiQu;
     const bOthQu = b.otherQu;
+    const bByokQu = b.byokQu;
     b.qu = round(b.qu, 4);
     b.geminiQu = round(bGemQu, 4);
     b.otherQu = round(bOthQu, 4);
-    b.pct = isAllView
-      ? round(
-          Math.max(
-            (bGemQu / geminiLimits.fiveHourLimitQu) * 100,
-            (bOthQu / otherLimits.fiveHourLimitQu) * 100
-          ),
-          2
-        )
-      : round((b.qu / fiveHourLimitQu) * 100, 2);
+    b.byokQu = round(bByokQu, 4);
+    if (isByokView) {
+      b.pct = null;
+    } else if (isAllView) {
+      b.pct = round(
+        Math.max(
+          (bGemQu / geminiLimits.fiveHourLimitQu) * 100,
+          (bOthQu / otherLimits.fiveHourLimitQu) * 100
+        ),
+        2
+      );
+    } else {
+      const subQu = activeLimitPool === 'other' ? bOthQu : bGemQu;
+      b.pct = round((subQu / fiveHourLimitQu) * 100, 2);
+    }
   }
 
   const dailySeries = dailySeriesDates.map((d) => {
     const item = dailySeriesMap.get(d);
-    const pct = isAllView
-      ? round(
-          Math.max(
-            (item.geminiQu / geminiLimits.weeklyLimitQu) * 100,
-            (item.otherQu / otherLimits.weeklyLimitQu) * 100
-          ),
-          2
-        )
-      : round((item.qu / weeklyLimitQu) * 100, 2);
+    let pct;
+    if (isByokView) {
+      pct = null;
+    } else if (isAllView) {
+      pct = round(
+        Math.max(
+          (item.geminiQu / geminiLimits.weeklyLimitQu) * 100,
+          (item.otherQu / otherLimits.weeklyLimitQu) * 100
+        ),
+        2
+      );
+    } else {
+      const subQu = activeLimitPool === 'other' ? item.otherQu : item.geminiQu;
+      pct = round((subQu / weeklyLimitQu) * 100, 2);
+    }
     return {
       date: item.date,
       label: item.label,
       qu: round(item.qu, 3),
       geminiQu: round(item.geminiQu, 3),
       otherQu: round(item.otherQu, 3),
+      byokQu: round(item.byokQu, 3),
       pct,
       steps: item.steps,
+      totalTokens: item.totalTokens,
     };
   });
 
   if (weeklyMode === 'rolling7d') {
-    weeklyNextResetAt = wkEarliestTs ? new Date(wkEarliestTs + SEVEN_DAYS_MS).toISOString() : null;
+    weeklyNextResetAt = isByokView
+      ? null
+      : wkEarliestTs
+        ? new Date(wkEarliestTs + SEVEN_DAYS_MS).toISOString()
+        : null;
   }
 
-  const fhUsedPct = round((fhQu / fiveHourLimitQu) * 100, 2);
-  const fhRemainingPct = round(Math.max(0, 100 - fhUsedPct), 2);
-  const nextRecoveryMs = fhEarliestTs ? Math.max(0, fhEarliestTs + FIVE_HOUR_MS - nowMs) : 0;
-  const nextRecoveryAt = fhEarliestTs ? new Date(fhEarliestTs + FIVE_HOUR_MS).toISOString() : null;
-
-  const wkUsedPct = round((wkQu / weeklyLimitQu) * 100, 2);
-  const wkRemainingPct = round(Math.max(0, 100 - wkUsedPct), 2);
   const elapsedDays =
     weeklyMode === 'fixedWeekly'
       ? Math.max(1, Math.min(7, (nowMs - weeklyStartMs) / DAY_MS))
       : 7;
-  const dailyAverageQu = round(wkQu / elapsedDays, 3);
-  const dailyAveragePct = round((dailyAverageQu / weeklyLimitQu) * 100, 2);
-  const projected7dPct = round(dailyAveragePct * 7, 2);
+  const reportedFhQu = !isAllView && !isByokView
+    ? (activeLimitPool === 'other' ? fhOthQu : fhGemQu)
+    : fhQu;
+  const reportedWkQu = !isAllView && !isByokView
+    ? (activeLimitPool === 'other' ? wkOthQu : wkGemQu)
+    : wkQu;
+  const wkTotalTokens = wkInput + wkCache + wkOutput;
+  const dailyAverageQu = round(reportedWkQu / elapsedDays, 3);
+  const dailyAverageTokens = Math.round(wkTotalTokens / elapsedDays);
+
+  let fhUsedPct;
+  let fhRemainingPct;
+  let nextRecoveryMs = 0;
+  let nextRecoveryAt = null;
+  let wkUsedPct;
+  let wkRemainingPct;
+  let dailyAveragePct;
+  let projected7dPct;
+
+  if (isByokView) {
+    fhUsedPct = null;
+    fhRemainingPct = null;
+    wkUsedPct = null;
+    wkRemainingPct = null;
+    dailyAveragePct = null;
+    projected7dPct = null;
+    weeklyNextResetAt = null;
+  } else if (isAllView) {
+    fhUsedPct = round(
+      Math.max(
+        (fhGemQu / geminiLimits.fiveHourLimitQu) * 100,
+        (fhOthQu / otherLimits.fiveHourLimitQu) * 100
+      ),
+      2
+    );
+    fhRemainingPct = round(Math.max(0, 100 - fhUsedPct), 2);
+    nextRecoveryMs = fhEarliestTs ? Math.max(0, fhEarliestTs + FIVE_HOUR_MS - nowMs) : 0;
+    nextRecoveryAt = fhEarliestTs ? new Date(fhEarliestTs + FIVE_HOUR_MS).toISOString() : null;
+    wkUsedPct = round(
+      Math.max(
+        (wkGemQu / geminiLimits.weeklyLimitQu) * 100,
+        (wkOthQu / otherLimits.weeklyLimitQu) * 100
+      ),
+      2
+    );
+    wkRemainingPct = round(Math.max(0, 100 - wkUsedPct), 2);
+    dailyAveragePct = round(
+      Math.max(
+        ((wkGemQu / elapsedDays) / geminiLimits.weeklyLimitQu) * 100,
+        ((wkOthQu / elapsedDays) / otherLimits.weeklyLimitQu) * 100
+      ),
+      2
+    );
+    projected7dPct = round(dailyAveragePct * 7, 2);
+  } else {
+    const subFhQu = activeLimitPool === 'other' ? fhOthQu : fhGemQu;
+    const subWkQu = activeLimitPool === 'other' ? wkOthQu : wkGemQu;
+    fhUsedPct = round((subFhQu / fiveHourLimitQu) * 100, 2);
+    fhRemainingPct = round(Math.max(0, 100 - fhUsedPct), 2);
+    nextRecoveryMs = fhEarliestTs ? Math.max(0, fhEarliestTs + FIVE_HOUR_MS - nowMs) : 0;
+    nextRecoveryAt = fhEarliestTs ? new Date(fhEarliestTs + FIVE_HOUR_MS).toISOString() : null;
+    wkUsedPct = round((subWkQu / weeklyLimitQu) * 100, 2);
+    wkRemainingPct = round(Math.max(0, 100 - wkUsedPct), 2);
+    dailyAveragePct = round(((subWkQu / elapsedDays) / weeklyLimitQu) * 100, 2);
+    projected7dPct = round(dailyAveragePct * 7, 2);
+  }
 
   // Build heatmap days & thresholds
   const activeDatesSorted = [...dayMap.keys()].sort();
   const rawDays = activeDatesSorted.map((dateStr) => {
     const d = dayMap.get(dateStr);
+    if (isByokView) {
+      return {
+        date: d.date,
+        dow: d.dow,
+        steps: d.steps,
+        inputTokens: d.inputTokens,
+        cacheReadTokens: d.cacheReadTokens,
+        outputTokens: d.outputTokens,
+        totalTokens: d.totalTokens,
+        qu: round(d.qu, 3),
+        weeklyPct: null,
+        fiveHourPct: null,
+        peakFiveHourPct: null,
+      };
+    }
     if (isAllView) {
       const gemPeak5hPct =
         ((geminiPeaks5h.peakByDate.get(dateStr) || 0) / geminiLimits.fiveHourLimitQu) * 100;
@@ -1278,6 +2271,7 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
         qu: round(d.qu, 3),
         geminiQu: round(d.geminiQu, 3),
         otherQu: round(d.otherQu, 3),
+        byokQu: round(d.byokQu, 3),
         weeklyPct: round(
           Math.max(
             (d.geminiQu / geminiLimits.weeklyLimitQu) * 100,
@@ -1295,7 +2289,8 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
         peakFiveHourPct: round(Math.max(gemPeak5hPct, othPeak5hPct), 2),
       };
     }
-    const peak5hQuForDay = peaks5h.peakByDate.get(dateStr) || 0;
+    const peak5hQuForDay = peaks5h.peakByDate?.get(dateStr) || 0;
+    const subDayQu = activeLimitPool === 'other' ? d.otherQu : d.geminiQu;
     return {
       date: d.date,
       dow: d.dow,
@@ -1305,15 +2300,15 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
       outputTokens: d.outputTokens,
       totalTokens: d.totalTokens,
       qu: round(d.qu, 3),
-      weeklyPct: round((d.qu / weeklyLimitQu) * 100, 2),
-      fiveHourPct: round((d.qu / fiveHourLimitQu) * 100, 2),
+      weeklyPct: round((subDayQu / weeklyLimitQu) * 100, 2),
+      fiveHourPct: round((subDayQu / fiveHourLimitQu) * 100, 2),
       peakFiveHourPct: round((peak5hQuForDay / fiveHourLimitQu) * 100, 2),
     };
   });
 
   const thresholds = {
-    weeklyPct: computeThresholds(rawDays.map((d) => d.weeklyPct), false),
-    fiveHourPct: computeThresholds(rawDays.map((d) => d.peakFiveHourPct), false),
+    weeklyPct: isByokView ? [0.25, 0.5, 1, 2] : computeThresholds(rawDays.map((d) => d.weeklyPct), false),
+    fiveHourPct: isByokView ? [0.25, 0.5, 1, 2] : computeThresholds(rawDays.map((d) => d.peakFiveHourPct), false),
     qu: computeThresholds(rawDays.map((d) => d.qu), false),
     tokens: computeThresholds(rawDays.map((d) => d.totalTokens), true),
     steps: computeThresholds(rawDays.map((d) => d.steps), true),
@@ -1321,8 +2316,8 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
 
   const heatmapDays = rawDays.map((d) => ({
     ...d,
-    levelWeekly: getLevel(d.weeklyPct, thresholds.weeklyPct),
-    levelFiveHour: getLevel(d.peakFiveHourPct, thresholds.fiveHourPct),
+    levelWeekly: isByokView ? 0 : getLevel(d.weeklyPct, thresholds.weeklyPct),
+    levelFiveHour: isByokView ? 0 : getLevel(d.peakFiveHourPct, thresholds.fiveHourPct),
     levelQu: getLevel(d.qu, thresholds.qu),
     levelTokens: getLevel(d.totalTokens, thresholds.tokens),
     levelSteps: getLevel(d.steps, thresholds.steps),
@@ -1345,9 +2340,9 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
     : {
         date: todayDate,
         qu: 0,
-        weeklyPct: 0,
-        fiveHourPct: 0,
-        peakFiveHourPct: 0,
+        weeklyPct: isByokView ? null : 0,
+        fiveHourPct: isByokView ? null : 0,
+        peakFiveHourPct: isByokView ? null : 0,
         steps: 0,
         inputTokens: 0,
         cacheReadTokens: 0,
@@ -1359,7 +2354,18 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
   const totalTokens = totalInput + totalCache + totalOutput;
   const cacheDenom = totalInput + totalCache;
 
-  const models = buildModelBreakdown(events, totalQu, geminiLimits.weeklyLimitQu, otherLimits.weeklyLimitQu);
+  const models = buildModelBreakdown(
+    events,
+    totalQu,
+    totalTokens,
+    geminiLimits.weeklyLimitQu,
+    otherLimits.weeklyLimitQu,
+    resolver,
+    isByokView,
+    eventPoolCodes,
+    eventPoolCodes ? -1 : fixedCode,
+    allModelStats
+  );
   const metadata = parsedData.metadata || {};
 
   return {
@@ -1392,6 +2398,7 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
       calibratedOtherFiveHour: Boolean(settings.calibratedOtherFiveHour),
       calibratedOtherWeekly: Boolean(settings.calibratedOtherWeekly),
       lastCalibratedOtherAt: settings.lastCalibratedOtherAt || null,
+      poolRouting: routing,
       pools: {
         gemini: {
           fiveHourLimitQu: geminiLimits.fiveHourLimitQu,
@@ -1411,9 +2418,10 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
     },
     filter: { pool: poolFilter, model: modelFilter },
     pools,
+    routingMeta,
     availableModels,
     fiveHour: {
-      usedQu: round(fhQu, 3),
+      usedQu: round(reportedFhQu, 3),
       limitQu: fiveHourLimitQu,
       usedPct: fhUsedPct,
       remainingPct: fhRemainingPct,
@@ -1432,7 +2440,7 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
     },
     weekly: {
       mode: weeklyMode,
-      usedQu: round(wkQu, 3),
+      usedQu: round(reportedWkQu, 3),
       limitQu: weeklyLimitQu,
       usedPct: wkUsedPct,
       remainingPct: wkRemainingPct,
@@ -1440,8 +2448,9 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
       inputTokens: wkInput,
       cacheReadTokens: wkCache,
       outputTokens: wkOutput,
-      totalTokens: wkInput + wkCache + wkOutput,
+      totalTokens: wkTotalTokens,
       dailyAverageQu,
+      dailyAverageTokens,
       dailyAveragePct,
       projected7dPct,
       peakHistoricalQu: peaks7d.peakQu,
@@ -1472,8 +2481,30 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
     },
     models,
     topConversations: {
-      last7d: buildConversationList(last7dEvents, metadata, geminiLimits, otherLimits, tzCtx, 15),
-      allTime: buildConversationList(events, metadata, geminiLimits, otherLimits, tzCtx, 15),
+      last7d: buildConversationList(
+        last7dEvents,
+        metadata,
+        geminiLimits,
+        otherLimits,
+        tzCtx,
+        15,
+        resolver,
+        isByokView,
+        last7dPoolCodes,
+        eventPoolCodes ? -1 : fixedCode
+      ),
+      allTime: buildConversationList(
+        events,
+        metadata,
+        geminiLimits,
+        otherLimits,
+        tzCtx,
+        15,
+        resolver,
+        isByokView,
+        eventPoolCodes,
+        eventPoolCodes ? -1 : fixedCode
+      ),
     },
   };
 }
@@ -1504,25 +2535,18 @@ export function buildDayDetail(parsedData, settings, options = {}) {
       ? settings.timezone
       : 'UTC';
   const tzCtx = getTzContext(tz);
-  const poolFilter = options.pool === 'gemini' || options.pool === 'other' ? options.pool : 'all';
+  const poolFilter =
+    options.pool === 'gemini' || options.pool === 'other' || options.pool === 'byok'
+      ? options.pool
+      : 'all';
   let modelFilter = options.model && options.model !== 'all' ? String(options.model) : 'all';
-  if (modelFilter !== 'all' && poolFilter !== 'all' && classifyQuotaPool(modelFilter) !== poolFilter) {
-    modelFilter = 'all';
-  }
   const dateStr = String(options.date || '').trim();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
     throw new Error(`Invalid date format: "${dateStr}". Expected YYYY-MM-DD.`);
   }
 
+  const resolver = createPoolResolver(settings);
   const allEvents = getFlattenedEvents(parsedData, settings);
-  const isAllView = poolFilter === 'all' && modelFilter === 'all';
-  const geminiLimits = poolFilter !== 'other' ? getEffectiveLimits(allEvents, settings, null, 'gemini') : null;
-  const otherLimits = poolFilter !== 'gemini' ? getEffectiveLimits(allEvents, settings, null, 'other') : null;
-  const activeLimitPool =
-    poolFilter === 'other' || (modelFilter !== 'all' && classifyQuotaPool(modelFilter) === 'other')
-      ? 'other'
-      : 'gemini';
-  const { fiveHourLimitQu, weeklyLimitQu } = activeLimitPool === 'other' ? otherLimits : geminiLimits;
 
   const [y, m, d] = dateStr.split('-').map(Number);
   const nextDateStr = shiftDateString(dateStr, 1);
@@ -1534,36 +2558,98 @@ export function buildDayDetail(parsedData, settings, options = {}) {
   const winStartIdx = lowerBoundTs(allEvents, dayStartMs - FIVE_HOUR_MS);
   const dayEndIdx = lowerBoundTs(allEvents, dayEndMs);
 
+  const windowSlice = [];
+  const slicePools = [];
+  let hasMatchingModelInPool = false;
+  for (let i = winStartIdx; i < dayEndIdx; i += 1) {
+    const ev = allEvents[i];
+    const evPool = resolver.resolve(ev.model, ev).pool;
+    if (evPool === 'ignored') continue;
+    if (poolFilter !== 'all' && evPool !== poolFilter) continue;
+    if (modelFilter !== 'all' && ev.model === modelFilter) {
+      hasMatchingModelInPool = true;
+    }
+    if (modelFilter === 'all' || ev.model === modelFilter) {
+      windowSlice.push(ev);
+      slicePools.push(evPool);
+    }
+  }
+
+  if (
+    modelFilter !== 'all' &&
+    poolFilter !== 'all' &&
+    !hasMatchingModelInPool &&
+    resolver.resolve(modelFilter).pool !== poolFilter
+  ) {
+    modelFilter = 'all';
+    windowSlice.length = 0;
+    slicePools.length = 0;
+    for (let i = winStartIdx; i < dayEndIdx; i += 1) {
+      const ev = allEvents[i];
+      const evPool = resolver.resolve(ev.model, ev).pool;
+      if (evPool === 'ignored' || evPool !== poolFilter) continue;
+      windowSlice.push(ev);
+      slicePools.push(evPool);
+    }
+  }
+
+  const isAllView = poolFilter === 'all' && modelFilter === 'all';
+  let activeLimitPool = 'gemini';
+  if (poolFilter === 'byok') {
+    activeLimitPool = 'byok';
+  } else if (poolFilter === 'other') {
+    activeLimitPool = 'other';
+  } else if (poolFilter === 'gemini') {
+    activeLimitPool = 'gemini';
+  } else if (modelFilter !== 'all') {
+    if (slicePools.length > 0) {
+      const hasG = slicePools.includes('gemini');
+      const hasO = slicePools.includes('other');
+      const hasB = slicePools.includes('byok');
+      if (hasB && !hasG && !hasO) activeLimitPool = 'byok';
+      else if (hasO && !hasG) activeLimitPool = 'other';
+      else activeLimitPool = 'gemini';
+    } else {
+      const rp = resolver.resolve(modelFilter).pool;
+      activeLimitPool = rp === 'byok' ? 'byok' : rp === 'other' ? 'other' : 'gemini';
+    }
+  }
+  const isByokView = activeLimitPool === 'byok';
+
+  const geminiLimits =
+    !isByokView && poolFilter !== 'other'
+      ? getEffectiveLimits(allEvents, settings, null, 'gemini', resolver)
+      : null;
+  const otherLimits =
+    !isByokView && poolFilter !== 'gemini'
+      ? getEffectiveLimits(allEvents, settings, null, 'other', resolver)
+      : null;
+  const activeLimits = isByokView ? null : activeLimitPool === 'other' ? otherLimits : geminiLimits;
+  const fiveHourLimitQu = activeLimits ? activeLimits.fiveHourLimitQu : null;
+  const weeklyLimitQu = activeLimits ? activeLimits.weeklyLimitQu : null;
+
   const hours = Array.from({ length: 24 }, (_, hour) => ({
     hour,
     label: `${String(hour).padStart(2, '0')}:00`,
     qu: 0,
     geminiQu: 0,
     otherQu: 0,
-    fiveHourPct: 0,
-    weeklyPct: 0,
+    byokQu: 0,
+    fiveHourPct: isByokView ? null : 0,
+    weeklyPct: isByokView ? null : 0,
     steps: 0,
     totalTokens: 0,
   }));
 
-  const windowSlice = [];
-  for (let i = winStartIdx; i < dayEndIdx; i += 1) {
-    const ev = allEvents[i];
-    const evPool = ev.pool || classifyQuotaPool(ev.model);
-    if (poolFilter !== 'all' && evPool !== poolFilter) continue;
-    if (modelFilter === 'all' || ev.model === modelFilter) {
-      windowSlice.push(ev);
-    }
-  }
-
   let peakFiveHourPct;
-  if (isAllView) {
+  if (isByokView) {
+    peakFiveHourPct = null;
+  } else if (isAllView) {
     const gemSlice = [];
     const othSlice = [];
     for (let i = 0; i < windowSlice.length; i += 1) {
-      const ev = windowSlice[i];
-      if ((ev.pool || classifyQuotaPool(ev.model)) === 'other') othSlice.push(ev);
-      else gemSlice.push(ev);
+      if (slicePools[i] === 'gemini') gemSlice.push(windowSlice[i]);
+      else if (slicePools[i] === 'other') othSlice.push(windowSlice[i]);
     }
     const gemPeak5hQu = computeSliceDayPeak5h(gemSlice, dayStartMs, dayEndMs);
     const othPeak5hQu = computeSliceDayPeak5h(othSlice, dayStartMs, dayEndMs);
@@ -1575,7 +2661,8 @@ export function buildDayDetail(parsedData, settings, options = {}) {
       2
     );
   } else {
-    const peak5hQuForDay = computeSliceDayPeak5h(windowSlice, dayStartMs, dayEndMs);
+    const subSlice = windowSlice.filter((_, idx) => slicePools[idx] === activeLimitPool);
+    const peak5hQuForDay = computeSliceDayPeak5h(subSlice, dayStartMs, dayEndMs);
     peakFiveHourPct = round((peak5hQuForDay / fiveHourLimitQu) * 100, 2);
   }
 
@@ -1583,6 +2670,7 @@ export function buildDayDetail(parsedData, settings, options = {}) {
   let qu = 0;
   let gemQu = 0;
   let othQu = 0;
+  let byokQu = 0;
   let steps = 0;
   let inputTokens = 0;
   let cacheReadTokens = 0;
@@ -1591,10 +2679,11 @@ export function buildDayDetail(parsedData, settings, options = {}) {
   for (let i = 0; i < windowSlice.length; i += 1) {
     const ev = windowSlice[i];
     if (ev.tsMs >= dayStartMs && ev.tsMs < dayEndMs) {
-      const isOtherEv = (ev.pool || classifyQuotaPool(ev.model)) === 'other';
+      const evPool = slicePools[i];
       dayEvents.push(ev);
       qu += ev.qu;
-      if (isOtherEv) othQu += ev.qu;
+      if (evPool === 'byok') byokQu += ev.qu;
+      else if (evPool === 'other') othQu += ev.qu;
       else gemQu += ev.qu;
       steps += ev.steps;
       inputTokens += ev.inputTokens;
@@ -1603,7 +2692,8 @@ export function buildDayDetail(parsedData, settings, options = {}) {
       const lp = getLocalPartsCtx(ev.tsMs, tzCtx);
       const h = hours[lp.hour];
       h.qu += ev.qu;
-      if (isOtherEv) h.otherQu += ev.qu;
+      if (evPool === 'byok') h.byokQu += ev.qu;
+      else if (evPool === 'other') h.otherQu += ev.qu;
       else h.geminiQu += ev.qu;
       h.steps += ev.steps;
       h.totalTokens += ev.totalTokens;
@@ -1614,10 +2704,15 @@ export function buildDayDetail(parsedData, settings, options = {}) {
     const h = hours[i];
     const hGemQu = h.geminiQu;
     const hOthQu = h.otherQu;
+    const hByokQu = h.byokQu;
     h.qu = round(h.qu, 3);
     h.geminiQu = round(hGemQu, 3);
     h.otherQu = round(hOthQu, 3);
-    if (isAllView) {
+    h.byokQu = round(hByokQu, 3);
+    if (isByokView) {
+      h.fiveHourPct = null;
+      h.weeklyPct = null;
+    } else if (isAllView) {
       h.fiveHourPct = round(
         Math.max(
           (hGemQu / geminiLimits.fiveHourLimitQu) * 100,
@@ -1633,50 +2728,57 @@ export function buildDayDetail(parsedData, settings, options = {}) {
         2
       );
     } else {
-      h.fiveHourPct = round((h.qu / fiveHourLimitQu) * 100, 2);
-      h.weeklyPct = round((h.qu / weeklyLimitQu) * 100, 2);
+      const subHQu = activeLimitPool === 'other' ? hOthQu : hGemQu;
+      h.fiveHourPct = round((subHQu / fiveHourLimitQu) * 100, 2);
+      h.weeklyPct = round((subHQu / weeklyLimitQu) * 100, 2);
     }
   }
 
   const dow = getDateDow(dateStr);
   const weekday = WEEKDAY_LABELS_ZH[dow] || '';
+  const dayTotalTokens = inputTokens + cacheReadTokens + outputTokens;
 
   const totalsObj = {
     qu: round(qu, 3),
-    weeklyPct: isAllView
-      ? round(
-          Math.max(
-            (gemQu / geminiLimits.weeklyLimitQu) * 100,
-            (othQu / otherLimits.weeklyLimitQu) * 100
-          ),
-          2
-        )
-      : round((qu / weeklyLimitQu) * 100, 2),
-    fiveHourPct: isAllView
-      ? round(
-          Math.max(
-            (gemQu / geminiLimits.fiveHourLimitQu) * 100,
-            (othQu / otherLimits.fiveHourLimitQu) * 100
-          ),
-          2
-        )
-      : round((qu / fiveHourLimitQu) * 100, 2),
+    weeklyPct: isByokView
+      ? null
+      : isAllView
+        ? round(
+            Math.max(
+              (gemQu / geminiLimits.weeklyLimitQu) * 100,
+              (othQu / otherLimits.weeklyLimitQu) * 100
+            ),
+            2
+          )
+        : round(((activeLimitPool === 'other' ? othQu : gemQu) / weeklyLimitQu) * 100, 2),
+    fiveHourPct: isByokView
+      ? null
+      : isAllView
+        ? round(
+            Math.max(
+              (gemQu / geminiLimits.fiveHourLimitQu) * 100,
+              (othQu / otherLimits.fiveHourLimitQu) * 100
+            ),
+            2
+          )
+        : round(((activeLimitPool === 'other' ? othQu : gemQu) / fiveHourLimitQu) * 100, 2),
     peakFiveHourPct,
     steps,
     inputTokens,
     cacheReadTokens,
     outputTokens,
-    totalTokens: inputTokens + cacheReadTokens + outputTokens,
+    totalTokens: dayTotalTokens,
   };
   if (isAllView) {
     totalsObj.geminiQu = round(gemQu, 3);
     totalsObj.otherQu = round(othQu, 3);
+    totalsObj.byokQu = round(byokQu, 3);
     totalsObj.geminiWeeklyPct = round((gemQu / geminiLimits.weeklyLimitQu) * 100, 2);
     totalsObj.otherWeeklyPct = round((othQu / otherLimits.weeklyLimitQu) * 100, 2);
   }
 
-  const gemLimForBreakdown = geminiLimits || otherLimits;
-  const othLimForBreakdown = otherLimits || geminiLimits;
+  const gemLimForBreakdown = geminiLimits || otherLimits || { fiveHourLimitQu: 25, weeklyLimitQu: 100 };
+  const othLimForBreakdown = otherLimits || geminiLimits || { fiveHourLimitQu: 10, weeklyLimitQu: 40 };
 
   return {
     date: dateStr,
@@ -1685,15 +2787,174 @@ export function buildDayDetail(parsedData, settings, options = {}) {
     model: modelFilter,
     totals: totalsObj,
     hours,
-    models: buildModelBreakdown(dayEvents, qu, gemLimForBreakdown.weeklyLimitQu, othLimForBreakdown.weeklyLimitQu),
+    models: buildModelBreakdown(
+      dayEvents,
+      qu,
+      dayTotalTokens,
+      gemLimForBreakdown.weeklyLimitQu,
+      othLimForBreakdown.weeklyLimitQu,
+      resolver,
+      isByokView
+    ),
     conversations: buildConversationList(
       dayEvents,
       parsedData.metadata || {},
       gemLimForBreakdown,
       othLimForBreakdown,
       tzCtx,
-      15
+      15,
+      resolver,
+      isByokView
     ),
+  };
+}
+
+export function applyPoolRoutingInput(currentPoolRouting, input = {}) {
+  const routing = normalizePoolRouting(currentPoolRouting);
+  const changes = [];
+  const warnings = [];
+
+  if (input && typeof input === 'object') {
+    if (input.routingPreset) {
+      const nonPresetRules = routing.rules.filter((r) => !String(r.id || '').startsWith('preset-'));
+      if (input.routingPreset === 'consumer') {
+        routing.unknownDefault = DEFAULT_POOL_ROUTING.unknownDefault;
+        routing.modelOverrides = {};
+        routing.dirDefaults = {};
+        routing.rules = nonPresetRules;
+        changes.push('路由预设已切换为标准订阅模式');
+      } else if (input.routingPreset === 'team_enterprise') {
+        routing.unknownDefault = DEFAULT_POOL_ROUTING.unknownDefault;
+        routing.rules = [
+          ...nonPresetRules,
+          {
+            id: 'preset-team-claude-byok',
+            enabled: true,
+            pool: 'byok',
+            dir: null,
+            modelPattern: 'claude-*',
+            since: null,
+            until: null,
+            note: 'Team/Enterprise Claude PAYG',
+          },
+          {
+            id: 'preset-team-model-claude-byok',
+            enabled: true,
+            pool: 'byok',
+            dir: null,
+            modelPattern: 'model_claude_*',
+            since: null,
+            until: null,
+            note: 'Team/Enterprise Claude PAYG',
+          },
+          ...[400, 401, 402, 403, 404, 405].map((n) => ({
+            id: `preset-team-placeholder-m${n}`,
+            enabled: true,
+            pool: 'byok',
+            dir: null,
+            modelPattern: `model_placeholder_m${n}`,
+            since: null,
+            until: null,
+            note: 'Team/Enterprise Claude PAYG',
+          })),
+        ];
+        changes.push('路由预设已切换为 Team / Enterprise（Claude 归入自接/按量池）');
+      } else if (input.routingPreset === 'all_byok') {
+        routing.unknownDefault = 'byok';
+        routing.modelOverrides = {};
+        routing.dirDefaults = {};
+        routing.rules = [
+          ...nonPresetRules,
+          {
+            id: 'preset-all-byok',
+            enabled: true,
+            pool: 'byok',
+            dir: null,
+            modelPattern: '*',
+            since: null,
+            until: null,
+            note: 'All BYOK / PAYG',
+          },
+        ];
+        changes.push('路由预设已切换为纯 BYOK / PAYG 模式');
+      }
+    }
+
+    if (input.unknownDefault === 'other' || input.unknownDefault === 'byok') {
+      routing.unknownDefault = input.unknownDefault;
+      changes.push(
+        `未识别模型默认归属已设为 ${input.unknownDefault === 'byok' ? '自接 API / BYOK' : '官方第三方池'}`
+      );
+    }
+
+    if (input.modelOverrides && typeof input.modelOverrides === 'object' && !Array.isArray(input.modelOverrides)) {
+      let updatedCount = 0;
+      for (const [rawModel, target] of Object.entries(input.modelOverrides)) {
+        const modelKey = String(rawModel || '').trim().slice(0, 256);
+        if (!modelKey) continue;
+        const lower = modelKey.toLowerCase();
+        for (const existingKey of Object.keys(routing.modelOverrides)) {
+          if (existingKey.toLowerCase() === lower) {
+            delete routing.modelOverrides[existingKey];
+          }
+        }
+        if (target === null) {
+          updatedCount += 1;
+        } else if (ROUTING_TARGET_SET.has(target)) {
+          routing.modelOverrides[modelKey] = target;
+          updatedCount += 1;
+        } else {
+          warnings.push(`无效的模型归属目标 "${target}"（模型 ${modelKey}），已忽略。`);
+        }
+      }
+      if (updatedCount > 0) {
+        changes.push('模型归属覆盖已更新');
+      }
+    }
+
+    if (input.dirDefaults && typeof input.dirDefaults === 'object' && !Array.isArray(input.dirDefaults)) {
+      let updatedCount = 0;
+      for (const [rawDir, target] of Object.entries(input.dirDefaults)) {
+        const dirKey = String(rawDir || '').trim().slice(0, 128);
+        if (!dirKey) continue;
+        const lower = dirKey.toLowerCase();
+        for (const existingKey of Object.keys(routing.dirDefaults)) {
+          if (existingKey.toLowerCase() === lower) {
+            delete routing.dirDefaults[existingKey];
+          }
+        }
+        if (target === null) {
+          updatedCount += 1;
+        } else if (DIR_DEFAULT_TARGET_SET.has(target)) {
+          routing.dirDefaults[dirKey] = target;
+          updatedCount += 1;
+        } else {
+          warnings.push(`无效的目录路由目标 "${target}"（目录 ${dirKey}），已忽略。`);
+        }
+      }
+      if (updatedCount > 0) {
+        changes.push('目录级路由规则已更新');
+      }
+    }
+
+    if (Array.isArray(input.routingRules)) {
+      routing.rules = normalizePoolRouting({ rules: input.routingRules }).rules;
+      changes.push('自定义路由规则已更新');
+    }
+
+    if (Array.isArray(input.dismissReviewModels)) {
+      const merged = [...routing.dismissedReviewModels, ...input.dismissReviewModels];
+      routing.dismissedReviewModels = normalizePoolRouting({ dismissedReviewModels: merged }).dismissedReviewModels;
+      if (input.dismissReviewModels.length > 0) {
+        changes.push('已忽略指定未识别模型提醒');
+      }
+    }
+  }
+
+  return {
+    poolRouting: normalizePoolRouting(routing),
+    changes,
+    warnings,
   };
 }
 
@@ -1709,6 +2970,7 @@ export function applyCalibration(
   const next = {
     ...currentSettings,
     modelWeights: { ...DEFAULT_MODEL_WEIGHTS, ...(currentSettings.modelWeights || {}) },
+    poolRouting: normalizePoolRouting(currentSettings.poolRouting),
   };
   const warnings = [];
   const changes = [];
@@ -1798,8 +3060,10 @@ export function applyCalibration(
 
   if (input.timezone !== undefined) {
     if (isValidTimezone(input.timezone)) {
-      next.timezone = input.timezone;
-      changes.push(`时区已设为 ${input.timezone}`);
+      if (input.timezone !== next.timezone) {
+        next.timezone = input.timezone;
+        changes.push(`时区已设为 ${input.timezone}`);
+      }
     } else {
       warnings.push(`无效时区 "${input.timezone}"，已保留原设置 ${next.timezone}。`);
     }
@@ -1837,6 +3101,11 @@ export function applyCalibration(
     }
     changes.push('模型权重已更新');
   }
+
+  const routingRes = applyPoolRoutingInput(next.poolRouting, input);
+  next.poolRouting = routingRes.poolRouting;
+  for (const c of routingRes.changes) changes.push(c);
+  for (const w of routingRes.warnings) warnings.push(w);
 
   if (input.planPreset) {
     const rawPreset = input.planPreset === 'ultra' ? 'ultra5x' : input.planPreset;
