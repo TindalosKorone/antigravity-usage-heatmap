@@ -274,7 +274,7 @@ test('MCP server exposes verbatim _meta, UI resource, and handles tools over std
 
     const realStderr = stderr
       .split(/\r?\n/)
-      .filter((l) => l.trim() && !l.includes('ExperimentalWarning'))
+      .filter((l) => l.trim() && !l.includes('ExperimentalWarning') && !l.includes('--trace-warnings'))
       .join('\n');
     assert.equal(realStderr, '', `unexpected stderr: ${realStderr}`);
 

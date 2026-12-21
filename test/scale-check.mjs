@@ -91,7 +91,7 @@ async function runHandshakeCheck(agDir, freshDataDir) {
 
   const realStderr = stderr
     .split(/\r?\n/)
-    .filter((l) => l.trim() && !l.includes('ExperimentalWarning'))
+    .filter((l) => l.trim() && !l.includes('ExperimentalWarning') && !l.includes('--trace-warnings'))
     .join('\n');
   assert.equal(realStderr, '', `unexpected MCP stderr: ${realStderr}`);
   assert.equal(toolsResp.result.tools.length, 6, 'expected 6 MCP tools');
