@@ -592,23 +592,34 @@ function renderHeatmap(data) {
   }
   weeks.push(currentWeek);
 
-  // Month headers aligned to week columns
+  // Month headers aligned to week columns with overlap suppression
+  const MIN_MONTH_LABEL_GAP = 3;
   let lastMonth = -1;
+  let lastLabelIdx = -MIN_MONTH_LABEL_GAP;
   const monthLabelsHtml = weeks.map((wk, wIdx) => {
     const firstValid = wk.find(Boolean);
     if (!firstValid) return '<span class="hm-month-label"></span>';
     const dt = parseLocalDate(firstValid.date);
     const month = dt.getUTCMonth();
     const dom = dt.getUTCDate();
-    if (month !== lastMonth && (wIdx === 0 ? dom <= 15 : true)) {
+    if (month !== lastMonth) {
       lastMonth = month;
-      // Avoid cramming first month label right next to second month
+      if (wIdx === 0 && dom > 15) {
+        return '<span class="hm-month-label"></span>';
+      }
+      // Suppress first label if a new month starts within the next few columns
       if (wIdx === 0 && weeks.length > 2) {
-        const nextWkFirst = weeks[1]?.find(Boolean);
-        if (nextWkFirst && parseLocalDate(nextWkFirst.date).getUTCMonth() !== month) {
-          return '<span class="hm-month-label"></span>';
+        for (let look = 1; look < MIN_MONTH_LABEL_GAP && look < weeks.length; look += 1) {
+          const nextFirst = weeks[look]?.find(Boolean);
+          if (nextFirst && parseLocalDate(nextFirst.date).getUTCMonth() !== month) {
+            return '<span class="hm-month-label"></span>';
+          }
         }
       }
+      if (wIdx - lastLabelIdx < MIN_MONTH_LABEL_GAP) {
+        return '<span class="hm-month-label"></span>';
+      }
+      lastLabelIdx = wIdx;
       return `<span class="hm-month-label">${MONTH_ZH[month]}</span>`;
     }
     return '<span class="hm-month-label"></span>';
@@ -1293,7 +1304,7 @@ function bindEvents() {
 }
 
 // ---------------- MCP App Bootstrap ----------------
-const app = new App({ name: 'Antigravity 用量热力图', version: '1.0.0' }, {});
+const app = new App({ name: 'Antigravity 用量热力图', version: '1.0.1' }, {});
 
 // Register all handlers BEFORE app.connect() so no notification is missed
 app.ontoolinput = ({ arguments: args } = {}) => {

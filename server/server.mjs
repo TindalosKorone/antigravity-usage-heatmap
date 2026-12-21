@@ -387,7 +387,7 @@ async function handleCalibration(rawArgs) {
 const server = new Server(
   {
     name: 'usage-heatmap',
-    version: '1.0.0',
+    version: '1.0.1',
   },
   {
     capabilities: {
