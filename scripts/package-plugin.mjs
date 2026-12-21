@@ -218,15 +218,17 @@ async function main() {
   const baseName = `${PLUGIN_NAME}-v${version}`;
   const zipPath = path.join(DIST_DIR, `${baseName}.zip`);
   const tarPath = path.join(DIST_DIR, `${baseName}.tar.gz`);
+  const distHtmlPath = path.join(DIST_DIR, 'app.html');
   const sumsPath = path.join(DIST_DIR, 'SHA256SUMS.txt');
 
   writeZip(STAGE_DIR, PLUGIN_NAME, zipPath);
   execFileSync('tar', ['-czf', tarPath, '-C', DIST_DIR, PLUGIN_NAME], { stdio: 'inherit' });
+  fs.copyFileSync(uiHtmlPath, distHtmlPath);
 
   const sumLines = [
     `${sha256File(zipPath)}  ${path.basename(zipPath)}`,
     `${sha256File(tarPath)}  ${path.basename(tarPath)}`,
-    `${sha256File(uiHtmlPath)}  app.html`,
+    `${sha256File(distHtmlPath)}  app.html`,
   ];
   fs.writeFileSync(sumsPath, `${sumLines.join('\n')}\n`, 'utf8');
 

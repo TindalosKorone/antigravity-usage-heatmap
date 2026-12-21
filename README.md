@@ -7,6 +7,8 @@
 
 A local, read-only Antigravity MCP App plugin that tracks 5-hour rolling and weekly subscription quota percentages with an interactive GitHub-style activity heatmap.
 
+![Antigravity Usage Heatmap](assets/screenshot.jpg)
+
 ## Features
 
 - **5h & Weekly Quota Tracking**：按加权配额单位（`QU`）估算 5 小时滚动窗口与周订阅消耗，支持套餐预设与一键校准。
