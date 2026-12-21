@@ -24,8 +24,53 @@ const RECENT_CACHE_TTL_MS = 5000;
 
 const memoryCache = new Map();
 
-export function getAntigravityDataDir() {
-  return process.env.ANTIGRAVITY_DATA_DIR || path.join(os.homedir(), '.gemini', 'antigravity');
+function dedupeResolvedPaths(paths) {
+  const seen = new Set();
+  const out = [];
+  for (const p of paths) {
+    if (typeof p !== 'string') continue;
+    const trimmed = p.trim();
+    if (!trimmed) continue;
+    const resolved = path.resolve(trimmed);
+    if (!seen.has(resolved)) {
+      seen.add(resolved);
+      out.push(resolved);
+    }
+  }
+  return out;
+}
+
+export function getAntigravityDataDirs(options = {}) {
+  if (Array.isArray(options.antigravityDirs) && options.antigravityDirs.length > 0) {
+    const resolved = dedupeResolvedPaths(options.antigravityDirs);
+    if (resolved.length > 0) return resolved;
+  }
+  if (typeof options.antigravityDir === 'string' && options.antigravityDir.trim()) {
+    return [path.resolve(options.antigravityDir.trim())];
+  }
+  if (typeof process.env.ANTIGRAVITY_DATA_DIR === 'string' && process.env.ANTIGRAVITY_DATA_DIR.trim()) {
+    const envDirs = dedupeResolvedPaths(process.env.ANTIGRAVITY_DATA_DIR.split(path.delimiter));
+    if (envDirs.length > 0) return envDirs;
+  }
+
+  const candidates = dedupeResolvedPaths([
+    process.env.ANTIGRAVITY_APP_DATA_DIR || '',
+    path.join(os.homedir(), '.gemini', 'antigravity-cli'),
+    path.join(os.homedir(), '.gemini', 'antigravity'),
+  ]);
+  const existing = candidates.filter((dir) => {
+    try {
+      return fs.existsSync(dir);
+    } catch {
+      return false;
+    }
+  });
+  if (existing.length > 0) return existing;
+  return [candidates[0] || path.resolve(os.homedir(), '.gemini', 'antigravity')];
+}
+
+export function getAntigravityDataDir(options = {}) {
+  return getAntigravityDataDirs(options)[0];
 }
 
 function toNonNegInt(value) {
@@ -253,9 +298,9 @@ function getDbSignature(antigravityDir) {
 function normalizeDbTimestamp(raw) {
   if (!raw || typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  if (!trimmed) return null;
+  if (!trimmed || trimmed.startsWith('0001-')) return null;
   const parsed = Date.parse(trimmed.includes('T') ? trimmed : trimmed.replace(' ', 'T'));
-  if (!Number.isFinite(parsed)) return null;
+  if (!Number.isFinite(parsed) || parsed <= 0) return null;
   return new Date(parsed).toISOString();
 }
 
@@ -304,19 +349,21 @@ export function scanUsageData(dataDir, options = {}) {
   const resolvedDataDir = path.resolve(dataDir);
   const forceRescan = Boolean(options.forceRescan);
   const allowRecentCache = Boolean(options.allowRecentCache);
-  const antigravityDir = options.antigravityDir || getAntigravityDataDir();
-  const brainDir = path.join(antigravityDir, 'brain');
+  const antigravityDirs = getAntigravityDataDirs(options);
+  const antigravityDir = antigravityDirs[0];
+  const dirsKey = antigravityDirs.join('\0');
 
   let mem = memoryCache.get(resolvedDataDir);
   if (
     !forceRescan &&
     allowRecentCache &&
     mem &&
-    mem.antigravityDir === antigravityDir &&
+    mem.dirsKey === dirsKey &&
     startedAt - mem.lastScanAt < RECENT_CACHE_TTL_MS
   ) {
     return {
       antigravityDir,
+      antigravityDirs,
       version: mem.version,
       models: mem.models,
       conversations: mem.conversations,
@@ -336,7 +383,7 @@ export function scanUsageData(dataDir, options = {}) {
   let cacheV2;
   let models;
   let modelToIdx;
-  if (!forceRescan && mem && mem.antigravityDir === antigravityDir) {
+  if (!forceRescan && mem && mem.dirsKey === dirsKey) {
     cacheV2 = mem.cacheV2;
     models = mem.models;
     modelToIdx = mem.modelToIdx;
@@ -359,79 +406,86 @@ export function scanUsageData(dataDir, options = {}) {
   let totalEvents = 0;
   let cacheDirty = forceRescan;
 
-  let entries = [];
-  try {
-    entries = fs.readdirSync(brainDir, { withFileTypes: true });
-  } catch {
-    entries = [];
-  }
-
-  for (let i = 0; i < entries.length; i += 1) {
-    const entry = entries[i];
-    if (!entry.isDirectory()) continue;
-    const convId = entry.name;
-    const transcriptPath = path.join(brainDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
-
-    let stat;
+  for (let dIdx = 0; dIdx < antigravityDirs.length; dIdx += 1) {
+    const dir = antigravityDirs[dIdx];
+    const brainDir = path.join(dir, 'brain');
+    let entries = [];
     try {
-      stat = fs.statSync(transcriptPath);
+      entries = fs.readdirSync(brainDir, { withFileTypes: true });
     } catch {
-      continue;
+      entries = [];
     }
-    if (!stat.isFile()) continue;
 
-    filesScanned += 1;
-    const cached = oldFiles[convId];
-    let records;
-    let parsedBytes;
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (!entry.isDirectory()) continue;
+      const convId = entry.name;
+      const transcriptPath = path.join(brainDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
 
-    if (
-      !forceRescan &&
-      cached &&
-      cached.m === stat.mtimeMs &&
-      cached.s === stat.size &&
-      Array.isArray(cached.r)
-    ) {
-      cacheHits += 1;
-      records = cached.r;
-      parsedBytes = Number.isFinite(cached.b) ? cached.b : stat.size;
-    } else if (
-      !forceRescan &&
-      cached &&
-      Array.isArray(cached.r) &&
-      Number.isFinite(cached.b) &&
-      cached.b > 0 &&
-      cached.b <= stat.size &&
-      stat.size > cached.s
-    ) {
-      // Incremental byte-offset tailing for growing transcript files
-      cacheMisses += 1;
-      cacheDirty = true;
-      const delta = parseTranscriptDelta(transcriptPath, cached.b, stat.size, modelToIdx, models);
-      if (delta.records.length > 0) {
-        records = cached.r.concat(delta.records);
-      } else {
-        records = cached.r;
+      let stat;
+      try {
+        stat = fs.statSync(transcriptPath);
+      } catch {
+        continue;
       }
-      parsedBytes = delta.parsedBytes;
-    } else {
-      cacheMisses += 1;
-      cacheDirty = true;
-      const full = parseTranscriptFull(transcriptPath, modelToIdx, models);
-      records = full.records;
-      parsedBytes = full.parsedBytes;
-    }
+      if (!stat.isFile()) continue;
 
-    nextFiles[convId] = {
-      m: stat.mtimeMs,
-      s: stat.size,
-      b: parsedBytes,
-      r: records,
-    };
+      filesScanned += 1;
+      const fileCacheKey = `${dir}::${convId}`;
+      const cached = oldFiles[fileCacheKey] || (antigravityDirs.length === 1 ? oldFiles[convId] : null);
+      let records;
+      let parsedBytes;
 
-    if (records.length > 0) {
-      conversations[convId] = records;
-      totalEvents += records.length;
+      if (
+        !forceRescan &&
+        cached &&
+        cached.m === stat.mtimeMs &&
+        cached.s === stat.size &&
+        Array.isArray(cached.r)
+      ) {
+        cacheHits += 1;
+        records = cached.r;
+        parsedBytes = Number.isFinite(cached.b) ? cached.b : stat.size;
+      } else if (
+        !forceRescan &&
+        cached &&
+        Array.isArray(cached.r) &&
+        Number.isFinite(cached.b) &&
+        cached.b > 0 &&
+        cached.b <= stat.size &&
+        stat.size > cached.s
+      ) {
+        // Incremental byte-offset tailing for growing transcript files
+        cacheMisses += 1;
+        cacheDirty = true;
+        const delta = parseTranscriptDelta(transcriptPath, cached.b, stat.size, modelToIdx, models);
+        if (delta.records.length > 0) {
+          records = cached.r.concat(delta.records);
+        } else {
+          records = cached.r;
+        }
+        parsedBytes = delta.parsedBytes;
+      } else {
+        cacheMisses += 1;
+        cacheDirty = true;
+        const full = parseTranscriptFull(transcriptPath, modelToIdx, models);
+        records = full.records;
+        parsedBytes = full.parsedBytes;
+      }
+
+      nextFiles[fileCacheKey] = {
+        m: stat.mtimeMs,
+        s: stat.size,
+        b: parsedBytes,
+        r: records,
+      };
+
+      if (records.length > 0) {
+        conversations[convId] = conversations[convId]
+          ? conversations[convId].concat(records)
+          : records;
+        totalEvents += records.length;
+      }
     }
   }
 
@@ -451,26 +505,45 @@ export function scanUsageData(dataDir, options = {}) {
   }
 
   // Only re-query SQLite when db/wal signature changes or on forced rescan
-  const dbSig = getDbSignature(antigravityDir);
+  const dbSig = antigravityDirs.map((d) => `${d}#${getDbSignature(d) ?? 'none'}`).join('||');
   let metadata;
   let dbAvailable;
   let dbChanged = false;
-  if (!forceRescan && mem && mem.antigravityDir === antigravityDir && dbSig === mem.dbSig) {
+  if (!forceRescan && mem && mem.dirsKey === dirsKey && dbSig === mem.dbSig) {
     metadata = mem.metadata;
     dbAvailable = mem.dbAvailable;
   } else {
-    const dbRes = readConversationMetadata(antigravityDir);
-    metadata = dbRes.metadata;
-    dbAvailable = dbRes.dbAvailable;
+    metadata = {};
+    dbAvailable = false;
+    for (let dIdx = 0; dIdx < antigravityDirs.length; dIdx += 1) {
+      const dbRes = readConversationMetadata(antigravityDirs[dIdx]);
+      if (dbRes.dbAvailable) dbAvailable = true;
+      for (const [id, item] of Object.entries(dbRes.metadata)) {
+        const prev = metadata[id];
+        if (!prev) {
+          metadata[id] = item;
+        } else {
+          metadata[id] = {
+            id,
+            title: prev.title || item.title,
+            parentId: prev.parentId || item.parentId,
+            projectId: prev.projectId || item.projectId,
+            lastModifiedAt: prev.lastModifiedAt || item.lastModifiedAt,
+          };
+        }
+      }
+    }
     dbChanged = true;
   }
 
   const conversationCount = Object.keys(metadata).length || Object.keys(conversations).length;
-  const prevVersion = mem && mem.antigravityDir === antigravityDir ? mem.version : 0;
+  const prevVersion = mem && mem.dirsKey === dirsKey ? mem.version : 0;
   const version = prevVersion === 0 || cacheDirty || dbChanged || forceRescan ? prevVersion + 1 : prevVersion;
 
   mem = {
     antigravityDir,
+    antigravityDirs,
+    dirsKey,
     cacheV2: nextCacheV2,
     models,
     modelToIdx,
@@ -488,6 +561,7 @@ export function scanUsageData(dataDir, options = {}) {
 
   return {
     antigravityDir,
+    antigravityDirs,
     version,
     models,
     conversations,

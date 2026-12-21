@@ -5,13 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { spawn } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { scanUsageData } from '../server/parser.mjs';
+import { getAntigravityDataDirs, scanUsageData } from '../server/parser.mjs';
 import {
   PLAN_PRESETS,
   applyCalibration,
   buildDashboardPayload,
   buildDayDetail,
+  classifyModelFamily,
   computeCalibrationMetrics,
   formatModelLabel,
   getLocalParts,
@@ -240,7 +242,9 @@ test('MCP server exposes verbatim _meta, UI resource, and handles tools over std
       const timer = setTimeout(() => reject(new Error('Timed out waiting for MCP responses')), 10_000);
       const poll = () => {
         const byId = new Map();
-        for (const line of stdout.split(/\r?\n/)) {
+        const linesOut = stdout.split(/\r?\n/);
+        linesOut.pop(); // Ignore incomplete trailing chunk until newline arrives
+        for (const line of linesOut) {
           if (!line.trim()) continue;
           const obj = JSON.parse(line);
           if (obj.id) byId.set(obj.id, obj);
@@ -315,4 +319,104 @@ test('plugin manifest, mcp_config, and SVG logo are valid', () => {
   const svg = fs.readFileSync(path.join(ROOT, 'assets', 'logo.svg'), 'utf8');
   assert.ok(svg.includes('<svg'));
   assert.ok(svg.includes('viewBox="0 0 128 128"'));
+});
+
+test('agy CLI multi-dir discovery, merge, and Go zero-time SQLite filtering', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uh-test-agy-'));
+  const prevDataDir = process.env.ANTIGRAVITY_DATA_DIR;
+  const prevAppDataDir = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  try {
+    const cliDir = path.join(tmp, 'antigravity-cli');
+    const desktopDir = path.join(tmp, 'antigravity');
+    const dataDir = path.join(tmp, 'plugin-data');
+
+    const cliLogDir = path.join(cliDir, 'brain', 'conv-cli', '.system_generated', 'logs');
+    const deskLogDir = path.join(desktopDir, 'brain', 'conv-desk', '.system_generated', 'logs');
+    fs.mkdirSync(cliLogDir, { recursive: true });
+    fs.mkdirSync(deskLogDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(cliLogDir, 'transcript.jsonl'),
+      `${JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-20T09:00:00Z',
+        model: 'claude-sonnet-5-5-high',
+        input_tokens: 100_000,
+        cache_read_tokens: 0,
+        output_tokens: 20_000,
+      })}\n`,
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(deskLogDir, 'transcript.jsonl'),
+      `${JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-20T10:00:00Z',
+        model: 'gemini-pro-orchestrator',
+        input_tokens: 200_000,
+        cache_read_tokens: 0,
+        output_tokens: 30_000,
+      })}\n`,
+      'utf8'
+    );
+
+    const db = new DatabaseSync(path.join(cliDir, 'conversation_summaries.db'));
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        parent_conversation_id TEXT,
+        project_id TEXT,
+        last_modified_time TEXT
+      );
+    `);
+    db.prepare(
+      'INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)'
+    ).run('conv-cli', 'CLI Session', '', 'default-cli-project', '0001-01-01 00:00:00+00:00');
+    db.close();
+
+    delete process.env.ANTIGRAVITY_DATA_DIR;
+    process.env.ANTIGRAVITY_APP_DATA_DIR = cliDir;
+    const discovered = getAntigravityDataDirs();
+    assert.ok(discovered.includes(path.resolve(cliDir)));
+
+    process.env.ANTIGRAVITY_DATA_DIR = desktopDir;
+    assert.deepEqual(getAntigravityDataDirs(), [path.resolve(desktopDir)]);
+
+    const merged = scanUsageData(dataDir, { antigravityDirs: [cliDir, desktopDir] });
+    assert.equal(merged.scan.filesScanned, 2);
+    assert.equal(merged.scan.totalEvents, 2);
+    assert.equal(merged.scan.dbAvailable, true);
+    assert.equal(merged.metadata['conv-cli'].title, 'CLI Session');
+    assert.equal(merged.metadata['conv-cli'].lastModifiedAt, null);
+
+    const dash = buildDashboardPayload(merged, normalizeSettings({ timezone: 'Asia/Shanghai' }), {
+      nowMs: Date.parse('2026-12-20T12:00:00Z'),
+    });
+    const cliConvo = dash.topConversations.allTime.find((c) => c.id === 'conv-cli');
+    assert.ok(cliConvo);
+    assert.equal(cliConvo.lastModifiedAt, '2026-12-20T09:00:00.000Z');
+  } finally {
+    if (prevDataDir === undefined) delete process.env.ANTIGRAVITY_DATA_DIR;
+    else process.env.ANTIGRAVITY_DATA_DIR = prevDataDir;
+    if (prevAppDataDir === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevAppDataDir;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('agy model family classification and label formatting', () => {
+  assert.equal(classifyModelFamily('claude-sonnet-5-5-high'), 'carbon');
+  assert.equal(formatModelLabel('claude-sonnet-5-5-high'), 'Claude Sonnet 5.5 High');
+
+  assert.equal(classifyModelFamily('claude-opus-5-5-high'), 'neon');
+  assert.equal(formatModelLabel('claude-opus-5-5-high'), 'Claude Opus 5.5 High');
+
+  assert.equal(classifyModelFamily('claude-haiku-4-5'), 'hydrogen');
+  assert.equal(classifyModelFamily('gemini-pro-orchestrator'), 'carbon');
+  assert.equal(classifyModelFamily('gemini-pro-orchestrator-neon'), 'neon');
+  assert.equal(classifyModelFamily('gemini-4-hydrogen-tiered-high'), 'hydrogen');
+  assert.equal(formatModelLabel('gemini-4-neon-xhigh'), 'Gemini 4 Neon XHigh');
 });

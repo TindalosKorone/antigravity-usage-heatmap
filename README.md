@@ -34,6 +34,12 @@ npm run build
 
 完成后在 Antigravity 左侧边栏或辅助栏 `+` 菜单打开 **Usage Heatmap**（若暂未显示，刷新界面或重启客户端）。
 
+### `agy` CLI 兼容说明
+
+- **自动识别数据目录**：优先读取 `ANTIGRAVITY_DATA_DIR`（支持多路径分隔符），未设置时自动探测 `ANTIGRAVITY_APP_DATA_DIR`、`~/.gemini/antigravity-cli` 与 `~/.gemini/antigravity`；若同时存在桌面端与 `agy` CLI 目录会自动合并统计。
+- **Web UI**：通过 `agy --hub` 或 Antigravity 桌面端可打开完整交互式热力图面板。
+- **插件校验**：可运行 `agy plugin validate ~/.gemini/config/plugins/usage-heatmap --strict` 验证清单与配置。
+
 ## Quota Formula & Calibration
 
 ```text
@@ -48,7 +54,7 @@ QU = (inputTokens × 1.0 + cacheReadTokens × 0.1 + outputTokens × 6.0) ÷ 1,00
 | `ultra20x` (20x) | 500 QU | 2000 QU |
 | `auto` | Peak 5h × 1.15 | Peak 7d × 1.15 |
 
-对照 Antigravity **Settings → Models & Usage** 中的剩余百分比，在面板右上角 **额度校准** 中填入即可反推真实额度上限（也支持直接调用 `calibrate_quota` 工具）。
+对照 Antigravity **Settings → Models & Usage**（或 `agy` CLI 的 `/usage` / `agy usage`）中的剩余百分比，在面板右上角 **额度校准** 中填入即可反推真实额度上限（也支持直接调用 `calibrate_quota` 工具）。
 
 ## Privacy & License
 

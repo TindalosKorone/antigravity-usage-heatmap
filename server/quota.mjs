@@ -191,20 +191,24 @@ export function classifyModelFamily(modelId) {
   if (cached !== undefined) return cached;
   const id = key.toLowerCase();
   let family = 'legacy';
-  if (
-    id.includes('neon') ||
-    id.includes('orchestrator-neon') ||
-    id.includes('opus') ||
-    id.includes('claude') ||
-    /(^|[-_])pro($|[-_])/.test(id)
-  ) {
+  if (id.includes('neon')) {
     family = 'neon';
-  } else if (id.includes('carbon') || id.includes('sonnet')) {
+  } else if (id.includes('carbon')) {
     family = 'carbon';
   } else if (id.includes('helium')) {
     family = 'helium';
-  } else if (id.includes('hydrogen') || id.includes('flash') || id.includes('checkpoint') || id.includes('haiku')) {
+  } else if (id.includes('hydrogen') || id.includes('checkpoint')) {
     family = 'hydrogen';
+  } else if (id.includes('orchestrator')) {
+    family = 'carbon';
+  } else if (id.includes('opus')) {
+    family = 'neon';
+  } else if (id.includes('sonnet')) {
+    family = 'carbon';
+  } else if (id.includes('haiku') || id.includes('flash')) {
+    family = 'hydrogen';
+  } else if (id.includes('claude') || /(^|[-_])pro($|[-_])/.test(id)) {
+    family = 'neon';
   }
   if (modelFamilyCache.size > 512) modelFamilyCache.clear();
   modelFamilyCache.set(key, family);
@@ -220,11 +224,13 @@ export function formatModelLabel(modelId) {
   else if (raw === 'legacy') label = 'Legacy (旧版)';
   else {
     label = raw
+      .replace(/(?<=-)(\d+)-(\d+)(?=-|$)/g, '$1.$2')
       .split('-')
       .map((part) => {
         const lower = part.toLowerCase();
         if (lower === 'xhigh') return 'XHigh';
         if (lower === 'agy') return 'AGY';
+        if (lower === 'gpt') return 'GPT';
         return part.charAt(0).toUpperCase() + part.slice(1);
       })
       .join(' ');
@@ -268,9 +274,12 @@ function getFlattenedEvents(parsedData, settings) {
   const weights = settings.modelWeights || DEFAULT_MODEL_WEIGHTS;
   const wKey = getWeightsKey(weights);
   const hasVersion = Number.isInteger(parsedData.version) && parsedData.version > 0;
+  const dirId = Array.isArray(parsedData.antigravityDirs)
+    ? parsedData.antigravityDirs.join('\0')
+    : parsedData.antigravityDir || '';
 
   if (hasVersion) {
-    const cacheKey = `${parsedData.antigravityDir || ''}|${parsedData.version}|${wKey}`;
+    const cacheKey = `${dirId}|${parsedData.version}|${wKey}`;
     const cached = flattenedEventsCache.get(cacheKey);
     if (cached) return cached;
   } else if (parsedData.conversations && typeof parsedData.conversations === 'object') {
@@ -335,14 +344,14 @@ function getFlattenedEvents(parsedData, settings) {
   events.sort((a, b) => a.tsMs - b.tsMs);
 
   if (hasVersion) {
-    // Keep cache bounded; evict older versions for the same antigravityDir
-    const prefix = `${parsedData.antigravityDir || ''}|`;
+    // Keep cache bounded; evict older versions for the same antigravityDir set
+    const prefix = `${dirId}|`;
     for (const k of flattenedEventsCache.keys()) {
       if (k.startsWith(prefix)) {
         flattenedEventsCache.delete(k);
       }
     }
-    flattenedEventsCache.set(`${parsedData.antigravityDir || ''}|${parsedData.version}|${wKey}`, events);
+    flattenedEventsCache.set(`${dirId}|${parsedData.version}|${wKey}`, events);
   } else if (parsedData.conversations && typeof parsedData.conversations === 'object') {
     let byWeights = weakEventsCache.get(parsedData.conversations);
     if (!byWeights) {
