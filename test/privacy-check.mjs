@@ -12,6 +12,7 @@ const FORBIDDEN_PATHS = [
   /\.db(-wal|-shm)?$/i,
   /(^|\/)node_modules(\/|$)/,
   /(^|\/)ui\/dist(\/|$)/,
+  /(^|\/)dist(\/|$)/,
 ];
 
 const FORBIDDEN_CONTENT = [
@@ -58,7 +59,7 @@ function listRepoFiles() {
       const full = path.join(dir, entry.name);
       const rel = path.relative(ROOT, full).replace(/\\/g, '/');
       if (entry.isDirectory()) {
-        if (entry.name === 'dist' && rel === 'ui/dist') continue;
+        if (entry.name === 'dist' && (rel === 'ui/dist' || rel === 'dist')) continue;
         if (skipDirs.has(entry.name) && entry.name !== 'dist') continue;
         walk(full);
       } else {

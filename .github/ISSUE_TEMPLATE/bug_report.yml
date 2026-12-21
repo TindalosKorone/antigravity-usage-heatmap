@@ -1,0 +1,38 @@
+name: Bug 反馈 / Bug Report
+description: 反馈插件报错、数据显示异常或兼容问题
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: surface
+    attributes:
+      label: 使用端 / Surface
+      options:
+        - Antigravity App (Desktop)
+        - agy CLI / agy --hub
+        - Antigravity IDE
+        - 其他 / Other
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: 操作系统 / OS
+      options:
+        - macOS
+        - Windows
+        - Linux
+        - Android / Termux
+    validations:
+      required: true
+  - type: input
+    id: node
+    attributes:
+      label: Node.js 版本（可选）
+      placeholder: v24.x
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述 / Description
+      description: 简述遇到的问题、复现步骤与报错日志（请勿贴入个人路径或敏感信息）
+    validations:
+      required: true

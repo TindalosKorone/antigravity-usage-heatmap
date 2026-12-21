@@ -32,6 +32,8 @@ npm --prefix ui install
 npm run build
 ```
 
+> 也可以直接从 [GitHub Releases](https://github.com/TindalosKorone/antigravity-usage-heatmap/releases) 或 Actions Artifacts 下载已构建好的 `usage-heatmap-v*.zip` / `.tar.gz`，解压到 `~/.gemini/config/plugins/` 即可开箱即用（无需本地执行 `npm install` / `build`）。
+
 完成后在 Antigravity 左侧边栏或辅助栏 `+` 菜单打开 **Usage Heatmap**（若暂未显示，刷新界面或重启客户端）。
 
 ### `agy` CLI 兼容说明

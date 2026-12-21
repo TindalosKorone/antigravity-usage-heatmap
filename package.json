@@ -17,6 +17,7 @@
   "scripts": {
     "start": "node server/server.mjs",
     "build": "npm --prefix ui run build",
+    "package": "node scripts/package-plugin.mjs",
     "test": "node --test test/usage-heatmap.test.mjs",
     "test:scale": "node test/scale-check.mjs",
     "check:privacy": "node test/privacy-check.mjs",
