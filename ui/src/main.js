@@ -13,6 +13,7 @@ const state = {
   hmPalette: 'green',      // 'green' | 'heat'
   convoRange: 'last7d',    // 'last7d' | 'allTime'
   selectedDate: null,
+  selectedPool: 'all',     // 'all' | 'gemini' | 'other'
   selectedModel: 'all',
   dayDetail: null,
   dayDetailLoading: false,
@@ -38,6 +39,14 @@ const PRESET_LIMITS = {
   ultra: { fiveHourLimitQu: 125, weeklyLimitQu: 500 },
   ultra5x: { fiveHourLimitQu: 125, weeklyLimitQu: 500 },
   ultra20x: { fiveHourLimitQu: 500, weeklyLimitQu: 2000 },
+};
+
+const OTHER_PRESET_LIMITS = {
+  free: { fiveHourLimitQu: 2, weeklyLimitQu: 8 },
+  pro: { fiveHourLimitQu: 10, weeklyLimitQu: 40 },
+  ultra: { fiveHourLimitQu: 50, weeklyLimitQu: 200 },
+  ultra5x: { fiveHourLimitQu: 50, weeklyLimitQu: 200 },
+  ultra20x: { fiveHourLimitQu: 200, weeklyLimitQu: 800 },
 };
 
 const WEEKDAY_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
@@ -198,6 +207,9 @@ function setBusy(busy) {
     const el = $(id);
     if (el) el.disabled = busy;
   }
+  document.querySelectorAll('.pool-tab').forEach((el) => {
+    el.disabled = busy;
+  });
 }
 
 // ---------------- Theme Sync ----------------
@@ -302,9 +314,21 @@ function renderAll() {
 
 function renderHeader(data) {
   const settings = data.settings || {};
+  const poolFilter = data.filter?.pool || state.selectedPool || 'all';
+  state.selectedPool = poolFilter;
+
   const presetKey = settings.planPreset || 'pro';
   const presetText = PRESET_LABELS[presetKey] || presetKey;
-  const isCal = Boolean(settings.calibratedFiveHour || settings.calibratedWeekly);
+  const isCal = poolFilter === 'other'
+    ? Boolean(settings.calibratedOtherFiveHour || settings.calibratedOtherWeekly)
+    : poolFilter === 'gemini'
+      ? Boolean(settings.calibratedFiveHour || settings.calibratedWeekly)
+      : Boolean(
+          settings.calibratedFiveHour ||
+          settings.calibratedWeekly ||
+          settings.calibratedOtherFiveHour ||
+          settings.calibratedOtherWeekly
+        );
 
   const badge = $('plan-badge');
   badge.textContent = isCal ? `${presetText} · 已校准` : presetText;
@@ -318,20 +342,42 @@ function renderHeader(data) {
   if (scan.durationMs != null) parts.push(`${Math.round(scan.durationMs)}ms`);
   $('scan-meta').textContent = parts.join(' · ') || '本地日志已加载';
 
+  // Sync pool bar
+  document.querySelectorAll('.pool-tab[data-pool]').forEach((btn) => {
+    const active = btn.dataset.pool === poolFilter;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', String(active));
+  });
+  if (data.pools?.gemini) {
+    const g = data.pools.gemini;
+    $('pool-meta-gemini').textContent = `5h ${fmtPct(g.fiveHour.usedPct)} · 周 ${fmtPct(g.weekly.usedPct)} · ${fmtQu(g.weekly.usedQu)}/${fmtQu(g.weekly.limitQu)} QU`;
+  }
+  if (data.pools?.other) {
+    const o = data.pools.other;
+    $('pool-meta-other').textContent = `5h ${fmtPct(o.fiveHour.usedPct)} · 周 ${fmtPct(o.weekly.usedPct)} · ${fmtQu(o.weekly.usedQu)}/${fmtQu(o.weekly.limitQu)} QU`;
+  }
+  if (data.totals) {
+    const gSteps = safeNum(data.pools?.gemini?.totals?.steps, 0);
+    const oSteps = safeNum(data.pools?.other?.totals?.steps, 0);
+    $('pool-meta-all').textContent = `Gemini ${fmtCompact(gSteps)} 步 · 其他 ${fmtCompact(oSteps)} 步`;
+  }
+
   // Sync model filter dropdown
   const select = $('model-filter');
   const currentFilter = data.filter?.model || state.selectedModel || 'all';
   state.selectedModel = currentFilter;
   const models = Array.isArray(data.availableModels) ? data.availableModels : [];
+  const allOptLabel = poolFilter === 'gemini' ? '全部 Gemini 模型' : poolFilter === 'other' ? '全部其他模型' : '全部模型';
   const optionsHtml = [
-    `<option value="all"${currentFilter === 'all' ? ' selected' : ''}>全部模型</option>`,
+    `<option value="all"${currentFilter === 'all' ? ' selected' : ''}>${allOptLabel}</option>`,
     ...models
       .filter((m) => m && m.id && m.id !== 'all')
       .map((m) => {
         const id = m.id;
         const label = m.label || id;
         const sel = id === currentFilter ? ' selected' : '';
-        return `<option value="${escapeHtml(id)}"${sel}>${escapeHtml(label)}</option>`;
+        const tag = poolFilter === 'all' && m.pool ? ` [${m.pool === 'other' ? '其他' : 'Gemini'}]` : '';
+        return `<option value="${escapeHtml(id)}"${sel}>${escapeHtml(label + tag)}</option>`;
       }),
   ].join('');
   select.innerHTML = optionsHtml;
@@ -344,76 +390,163 @@ function renderHeader(data) {
   });
 }
 
+function renderSplitPoolBars(hostId, kind, pools) {
+  const host = $(hostId);
+  if (!host || !pools?.gemini || !pools?.other) return;
+  const entries = [
+    { id: 'gemini', dot: 'is-gemini', label: 'Gemini 额度池', p: pools.gemini },
+    { id: 'other', dot: 'is-other', label: '其他模型池 (Claude / GPT)', p: pools.other },
+  ];
+  host.innerHTML = entries.map(({ id, dot, label, p }) => {
+    const win = kind === '5h' ? p.fiveHour : p.weekly;
+    const used = safeNum(win.usedPct, 0);
+    const rem = win.remainingPct != null ? safeNum(win.remainingPct, 0) : Math.max(0, 100 - used);
+    const cls = statusLevelClass(used);
+    const cal = kind === '5h' ? p.calibratedFiveHour : p.calibratedWeekly;
+    const extra = kind === '5h'
+      ? (win.nextRecoveryInSeconds > 0 ? `${fmtDuration(win.nextRecoveryInSeconds)}后释放` : '无待释放')
+      : `日均 ${fmtPct(win.dailyAveragePct)}`;
+    return `
+      <div class="split-pool-row" data-jump-pool="${id}" title="点击切换到 ${escapeHtml(label)}">
+        <div class="split-pool-top">
+          <span class="split-pool-label">
+            <span class="pool-dot ${dot}" aria-hidden="true"></span>
+            <span>${escapeHtml(label)}</span>
+            ${cal ? '<span class="badge badge-calibrated">已校准</span>' : ''}
+          </span>
+          <span class="split-pool-val tabular">${fmtPct(used)} 已用</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill ${cls}" style="width:${Math.min(100, Math.max(0, used))}%"></div>
+        </div>
+        <div class="split-pool-sub tabular">
+          <span>${fmtQu(win.usedQu)} / ${fmtQu(win.limitQu)} QU · 剩余 ${fmtPct(rem)}</span>
+          <span>${escapeHtml(extra)}</span>
+        </div>
+      </div>
+    `;
+  }).join('');
+  host.querySelectorAll('[data-jump-pool]').forEach((el) => {
+    el.addEventListener('click', () => switchPool(el.dataset.jumpPool));
+  });
+}
+
 function renderHeroCards(data) {
   const fh = data.fiveHour || {};
   const wk = data.weekly || {};
   const settings = data.settings || {};
   const tz = data.timezone;
+  const poolFilter = data.filter?.pool || state.selectedPool || 'all';
+  const modelFilter = data.filter?.model || state.selectedModel || 'all';
+  const isSplit = poolFilter === 'all' && modelFilter === 'all' && Boolean(data.pools?.gemini && data.pools?.other);
 
-  // 5-hour rolling quota
-  const fhUsed = safeNum(fh.usedPct, 0);
-  const fhRem = fh.remainingPct != null ? safeNum(fh.remainingPct, 0) : Math.max(0, 100 - fhUsed);
-  const fhCls = statusLevelClass(fhUsed);
+  let activePool = 'gemini';
+  if (poolFilter === 'other') activePool = 'other';
+  else if (modelFilter !== 'all') {
+    const mInfo = (data.availableModels || []).find((m) => m.id === modelFilter);
+    if (mInfo?.pool === 'other') activePool = 'other';
+  }
+  const poolCfg = settings.pools?.[activePool] || {
+    calibratedFiveHour: settings.calibratedFiveHour,
+    calibratedWeekly: settings.calibratedWeekly,
+  };
 
-  $('fh-used-pct').textContent = fmtPct(fhUsed);
-  $('fh-used-pct').className = `big-pct ${fhCls}`;
-  $('fh-rem-pct').textContent = `剩余 ${fmtPct(fhRem)}`;
-  $('fh-qu-ratio').textContent = `${fmtQu(fh.usedQu)} / ${fmtQu(fh.limitQu)} QU`;
+  $('fh-single-view').classList.toggle('hidden', isSplit);
+  $('fh-split-view').classList.toggle('hidden', !isSplit);
+  $('wk-single-view').classList.toggle('hidden', isSplit);
+  $('wk-split-view').classList.toggle('hidden', !isSplit);
 
-  const fhBar = $('fh-progress-bar');
-  fhBar.className = `progress-fill ${fhCls}`;
-  fhBar.style.width = `${Math.min(100, Math.max(0, fhUsed))}%`;
-  $('fh-progress-track').setAttribute('aria-valuenow', String(Math.round(Math.min(100, Math.max(0, fhUsed)))));
+  if (isSplit) {
+    $('fh-card-title').textContent = '5小时滚动额度（分池）';
+    $('wk-card-title').textContent = '周订阅额度（分池）';
+    $('fh-cal-badge').textContent = '已分离';
+    $('fh-cal-badge').className = 'badge badge-neutral';
+    $('wk-cal-badge').textContent = '已分离';
+    $('wk-cal-badge').className = 'badge badge-neutral';
+    $('wk-mode-label').textContent = wk.mode === 'fixedWeekly' ? '固定周重置 · 点击池子查看明细' : '滚动 7 天 · 点击池子查看明细';
+    renderSplitPoolBars('fh-split-view', '5h', data.pools);
+    renderSplitPoolBars('wk-split-view', 'weekly', data.pools);
+  } else {
+    const poolPrefix = activePool === 'other' ? '其他模型 · ' : 'Gemini · ';
+    $('fh-card-title').textContent = `${poolPrefix}5小时滚动额度`;
+    $('wk-card-title').textContent = `${poolPrefix}周订阅额度`;
 
-  const fhCalBadge = $('fh-cal-badge');
-  fhCalBadge.textContent = settings.calibratedFiveHour ? '已校准' : '预设估算';
-  fhCalBadge.className = settings.calibratedFiveHour ? 'badge badge-calibrated' : 'badge badge-subtle';
+    // 5-hour rolling quota
+    const fhUsed = safeNum(fh.usedPct, 0);
+    const fhRem = fh.remainingPct != null ? safeNum(fh.remainingPct, 0) : Math.max(0, 100 - fhUsed);
+    const fhCls = statusLevelClass(fhUsed);
 
-  $('fh-tokens').textContent = `入 ${fmtCompact(fh.inputTokens)} · 缓 ${fmtCompact(fh.cacheReadTokens)} · 出 ${fmtCompact(fh.outputTokens)}`;
-  $('fh-recovery').textContent = fh.nextRecoveryInSeconds > 0
-    ? `${fmtDuration(fh.nextRecoveryInSeconds)}后释放`
-    : '窗口暂无待释放';
+    $('fh-used-pct').textContent = fmtPct(fhUsed);
+    $('fh-used-pct').className = `big-pct ${fhCls}`;
+    $('fh-rem-pct').textContent = `剩余 ${fmtPct(fhRem)}`;
+    $('fh-qu-ratio').textContent = `${fmtQu(fh.usedQu)} / ${fmtQu(fh.limitQu)} QU`;
 
-  const fhPeakPct = fh.limitQu > 0 ? (safeNum(fh.peakHistoricalQu) / fh.limitQu) * 100 : 0;
-  $('fh-peak-label').textContent = `历史峰值 ${fmtQu(fh.peakHistoricalQu)} QU (${fmtPct(fhPeakPct, 0)})`;
+    const fhBar = $('fh-progress-bar');
+    fhBar.className = `progress-fill ${fhCls}`;
+    fhBar.style.width = `${Math.min(100, Math.max(0, fhUsed))}%`;
+    $('fh-progress-track').setAttribute('aria-valuenow', String(Math.round(Math.min(100, Math.max(0, fhUsed)))));
 
-  renderSparkline(fh.buckets || [], fh.limitQu);
+    const fhCalBadge = $('fh-cal-badge');
+    fhCalBadge.textContent = poolCfg.calibratedFiveHour ? '已校准' : '预设估算';
+    fhCalBadge.className = poolCfg.calibratedFiveHour ? 'badge badge-calibrated' : 'badge badge-subtle';
 
-  // Weekly quota
-  const wkUsed = safeNum(wk.usedPct, 0);
-  const wkRem = wk.remainingPct != null ? safeNum(wk.remainingPct, 0) : Math.max(0, 100 - wkUsed);
-  const wkCls = statusLevelClass(wkUsed);
+    $('fh-tokens').textContent = `入 ${fmtCompact(fh.inputTokens)} · 缓 ${fmtCompact(fh.cacheReadTokens)} · 出 ${fmtCompact(fh.outputTokens)}`;
+    $('fh-recovery').textContent = fh.nextRecoveryInSeconds > 0
+      ? `${fmtDuration(fh.nextRecoveryInSeconds)}后释放`
+      : '窗口暂无待释放';
 
-  $('wk-used-pct').textContent = fmtPct(wkUsed);
-  $('wk-used-pct').className = `big-pct ${wkCls}`;
-  $('wk-rem-pct').textContent = `剩余 ${fmtPct(wkRem)}`;
-  $('wk-qu-ratio').textContent = `${fmtQu(wk.usedQu)} / ${fmtQu(wk.limitQu)} QU`;
+    // Weekly quota
+    const wkUsed = safeNum(wk.usedPct, 0);
+    const wkRem = wk.remainingPct != null ? safeNum(wk.remainingPct, 0) : Math.max(0, 100 - wkUsed);
+    const wkCls = statusLevelClass(wkUsed);
 
-  const wkBar = $('wk-progress-bar');
-  wkBar.className = `progress-fill ${wkCls}`;
-  wkBar.style.width = `${Math.min(100, Math.max(0, wkUsed))}%`;
-  $('wk-progress-track').setAttribute('aria-valuenow', String(Math.round(Math.min(100, Math.max(0, wkUsed)))));
+    $('wk-used-pct').textContent = fmtPct(wkUsed);
+    $('wk-used-pct').className = `big-pct ${wkCls}`;
+    $('wk-rem-pct').textContent = `剩余 ${fmtPct(wkRem)}`;
+    $('wk-qu-ratio').textContent = `${fmtQu(wk.usedQu)} / ${fmtQu(wk.limitQu)} QU`;
 
-  $('wk-mode-label').textContent = wk.mode === 'fixedWeekly' ? '固定周重置' : '滚动 7 天';
-  const wkCalBadge = $('wk-cal-badge');
-  wkCalBadge.textContent = settings.calibratedWeekly ? '已校准' : '预设估算';
-  wkCalBadge.className = settings.calibratedWeekly ? 'badge badge-calibrated' : 'badge badge-subtle';
+    const wkBar = $('wk-progress-bar');
+    wkBar.className = `progress-fill ${wkCls}`;
+    wkBar.style.width = `${Math.min(100, Math.max(0, wkUsed))}%`;
+    $('wk-progress-track').setAttribute('aria-valuenow', String(Math.round(Math.min(100, Math.max(0, wkUsed)))));
 
-  $('wk-burn-rate').textContent = `日均 ${fmtPct(wk.dailyAveragePct)} · 7日预计 ${fmtPct(wk.projected7dPct, 0)}`;
-  $('wk-reset').textContent = fmtResetTime(wk.nextResetAt, tz);
+    $('wk-mode-label').textContent = wk.mode === 'fixedWeekly' ? '固定周重置' : '滚动 7 天';
+    const wkCalBadge = $('wk-cal-badge');
+    wkCalBadge.textContent = poolCfg.calibratedWeekly ? '已校准' : '预设估算';
+    wkCalBadge.className = poolCfg.calibratedWeekly ? 'badge badge-calibrated' : 'badge badge-subtle';
 
-  const wkPeakPct = wk.limitQu > 0 ? (safeNum(wk.peakHistoricalQu) / wk.limitQu) * 100 : 0;
-  $('wk-peak-label').textContent = `历史峰值 ${fmtQu(wk.peakHistoricalQu)} QU (${fmtPct(wkPeakPct, 0)})`;
+    $('wk-burn-rate').textContent = `日均 ${fmtPct(wk.dailyAveragePct)} · 7日预计 ${fmtPct(wk.projected7dPct, 0)}`;
+    $('wk-reset').textContent = fmtResetTime(wk.nextResetAt, tz);
+  }
 
-  renderWeeklyBars(wk.dailySeries || [], data.today?.date);
+  if (isSplit) {
+    const g = data.pools.gemini;
+    const o = data.pools.other;
+    $('fh-peak-label').textContent = `分池峰值: G ${fmtQu(g.fiveHour.peakHistoricalQu)} · 他 ${fmtQu(o.fiveHour.peakHistoricalQu)} QU`;
+    renderSparkline(fh.buckets || [], { isSplit: true, settings });
+    $('wk-peak-label').textContent = `分池峰值: G ${fmtQu(g.weekly.peakHistoricalQu)} · 他 ${fmtQu(o.weekly.peakHistoricalQu)} QU`;
+    renderWeeklyBars(wk.dailySeries || [], data.today?.date, { isSplit: true, settings });
+  } else {
+    const fhPeakPct = fh.limitQu > 0 ? (safeNum(fh.peakHistoricalQu) / fh.limitQu) * 100 : 0;
+    $('fh-peak-label').textContent = `历史峰值 ${fmtQu(fh.peakHistoricalQu)} QU (${fmtPct(fhPeakPct, 0)})`;
+    renderSparkline(fh.buckets || [], { isSplit: false, settings });
+
+    const wkPeakPct = wk.limitQu > 0 ? (safeNum(wk.peakHistoricalQu) / wk.limitQu) * 100 : 0;
+    $('wk-peak-label').textContent = `历史峰值 ${fmtQu(wk.peakHistoricalQu)} QU (${fmtPct(wkPeakPct, 0)})`;
+    renderWeeklyBars(wk.dailySeries || [], data.today?.date, { isSplit: false, settings });
+  }
 }
 
-function renderSparkline(buckets) {
+function renderSparkline(buckets, opts = {}) {
   const host = $('fh-sparkline');
   if (!Array.isArray(buckets) || buckets.length === 0) {
     host.innerHTML = '<div class="empty-state">暂无脉冲数据</div>';
     return;
   }
+
+  const isSplit = Boolean(opts.isSplit && opts.settings?.pools);
+  const gemFhLimit = safeNum(opts.settings?.pools?.gemini?.fiveHourLimitQu, 25);
+  const othFhLimit = safeNum(opts.settings?.pools?.other?.fiveHourLimitQu, 10);
 
   const maxQu = Math.max(...buckets.map((b) => safeNum(b.qu, 0)), 1);
   host.innerHTML = buckets.map((b, i) => {
@@ -430,23 +563,40 @@ function renderSparkline(buckets) {
   host.querySelectorAll('.spark-col').forEach((el) => {
     const b = buckets[Number(el.dataset.sparkIdx)];
     el.addEventListener('pointerenter', (e) => {
-      showSimpleTooltip(e, b.label || '10分钟窗口', [
-        ['消耗占比', fmtPct(b.pct)],
-        ['加权 QU', fmtQu(b.qu)],
-        ['调用步数', fmtInt(b.steps)],
-      ]);
+      if (isSplit) {
+        const gQu = safeNum(b.geminiQu, 0);
+        const oQu = safeNum(b.otherQu, 0);
+        const gPct = gemFhLimit > 0 ? (gQu / gemFhLimit) * 100 : 0;
+        const oPct = othFhLimit > 0 ? (oQu / othFhLimit) * 100 : 0;
+        showSimpleTooltip(e, b.label || '10分钟窗口', [
+          ['Gemini', `${fmtQu(gQu)} QU (${fmtPct(gPct)})`],
+          ['其他', `${fmtQu(oQu)} QU (${fmtPct(oPct)})`],
+          ['合计 QU', fmtQu(b.qu)],
+          ['调用步数', fmtInt(b.steps)],
+        ]);
+      } else {
+        showSimpleTooltip(e, b.label || '10分钟窗口', [
+          ['消耗占比', fmtPct(b.pct)],
+          ['加权 QU', fmtQu(b.qu)],
+          ['调用步数', fmtInt(b.steps)],
+        ]);
+      }
     });
     el.addEventListener('pointermove', positionTooltip);
     el.addEventListener('pointerleave', hideTooltip);
   });
 }
 
-function renderWeeklyBars(series, todayDate) {
+function renderWeeklyBars(series, todayDate, opts = {}) {
   const host = $('wk-daily-bars');
   if (!Array.isArray(series) || series.length === 0) {
     host.innerHTML = '<div class="empty-state">暂无周数据</div>';
     return;
   }
+
+  const isSplit = Boolean(opts.isSplit && opts.settings?.pools);
+  const gemWkLimit = safeNum(opts.settings?.pools?.gemini?.weeklyLimitQu, 100);
+  const othWkLimit = safeNum(opts.settings?.pools?.other?.weeklyLimitQu, 40);
 
   const maxQu = Math.max(...series.map((d) => safeNum(d.qu, 0)), 1);
   host.innerHTML = series.map((d, i) => {
@@ -466,11 +616,24 @@ function renderWeeklyBars(series, todayDate) {
   host.querySelectorAll('.wk-col').forEach((el) => {
     const d = series[Number(el.dataset.wkIdx)];
     el.addEventListener('pointerenter', (e) => {
-      showSimpleTooltip(e, `${d.date || d.label} ${getWeekdayFromDate(d.date)}`, [
-        ['周额度占比', fmtPct(d.pct)],
-        ['加权 QU', fmtQu(d.qu)],
-        ['调用步数', fmtInt(d.steps)],
-      ]);
+      if (isSplit) {
+        const gQu = safeNum(d.geminiQu, 0);
+        const oQu = safeNum(d.otherQu, 0);
+        const gPct = gemWkLimit > 0 ? (gQu / gemWkLimit) * 100 : 0;
+        const oPct = othWkLimit > 0 ? (oQu / othWkLimit) * 100 : 0;
+        showSimpleTooltip(e, `${d.date || d.label} ${getWeekdayFromDate(d.date)}`, [
+          ['Gemini 周占比', `${fmtPct(gPct)} (${fmtQu(gQu)} QU)`],
+          ['其他 周占比', `${fmtPct(oPct)} (${fmtQu(oQu)} QU)`],
+          ['合计 QU', fmtQu(d.qu)],
+          ['调用步数', fmtInt(d.steps)],
+        ]);
+      } else {
+        showSimpleTooltip(e, `${d.date || d.label} ${getWeekdayFromDate(d.date)}`, [
+          ['周额度占比', fmtPct(d.pct)],
+          ['加权 QU', fmtQu(d.qu)],
+          ['调用步数', fmtInt(d.steps)],
+        ]);
+      }
     });
     el.addEventListener('pointermove', positionTooltip);
     el.addEventListener('pointerleave', hideTooltip);
@@ -483,8 +646,20 @@ function renderWeeklyBars(series, todayDate) {
 function renderKpiStrip(data) {
   const today = data.today || {};
   const totals = data.totals || {};
+  const poolFilter = data.filter?.pool || state.selectedPool || 'all';
+  const modelFilter = data.filter?.model || state.selectedModel || 'all';
+  const isSplit = poolFilter === 'all' && modelFilter === 'all' && Boolean(data.pools?.gemini && data.pools?.other);
 
-  if (state.basis === 'fiveHourPct') {
+  if (isSplit) {
+    const g = data.pools.gemini;
+    const o = data.pools.other;
+    $('kpi-today-main').textContent = `${fmtQu(today.qu)} QU`;
+    if (state.basis === 'fiveHourPct') {
+      $('kpi-today-sub').textContent = `5h峰值: G ${fmtPct(g.today.peakFiveHourPct)} · 他 ${fmtPct(o.today.peakFiveHourPct)}`;
+    } else {
+      $('kpi-today-sub').textContent = `周占比: G ${fmtPct(g.today.weeklyPct)} · 他 ${fmtPct(o.today.weeklyPct)}`;
+    }
+  } else if (state.basis === 'fiveHourPct') {
     $('kpi-today-main').textContent = fmtPct(today.fiveHourPct);
     $('kpi-today-sub').textContent = `5h额度 · 周额度 ${fmtPct(today.weeklyPct)}`;
   } else {
@@ -698,12 +873,17 @@ function renderModels(data) {
     const hitPct = safeNum(m.cacheHitRate, 0);
     const weight = safeNum(m.weight, 1);
 
+    const poolTag = m.pool === 'other'
+      ? '<span class="model-pool-tag is-other">其他</span>'
+      : '<span class="model-pool-tag is-gemini">Gemini</span>';
+
     return `
       <div class="model-row">
         <div class="model-row-top">
           <div class="model-name" title="${escapeHtml(m.id || m.label)}">
             ${escapeHtml(m.label || m.id)}
             <span class="model-weight-tag">×${weight.toFixed(weight % 1 === 0 ? 0 : 1)}</span>
+            ${poolTag}
           </div>
           <div class="model-share">${fmtPct(share)}</div>
         </div>
@@ -734,6 +914,7 @@ function renderConversations(data) {
     return;
   }
 
+  const poolFilter = data.filter?.pool || state.selectedPool || 'all';
   host.innerHTML = list.slice(0, 10).map((c) => {
     const title = (c.title && c.title.trim()) ? c.title.trim() : `对话 ${String(c.id || '').slice(0, 8)}`;
     const pctVal = state.basis === 'fiveHourPct' ? safeNum(c.fiveHourPct, 0) : safeNum(c.weeklyPct, 0);
@@ -741,11 +922,18 @@ function renderConversations(data) {
     const subBadge = safeNum(c.subagentCount, 0) > 0
       ? `<span class="badge-subagent">含 ${fmtInt(c.subagentCount)} 个子任务</span>`
       : '';
+    const poolTag = poolFilter === 'all' && c.pool
+      ? c.pool === 'other'
+        ? '<span class="model-pool-tag is-other">其他</span>'
+        : c.pool === 'mixed'
+          ? '<span class="model-pool-tag is-mixed">双池</span>'
+          : '<span class="model-pool-tag is-gemini">Gemini</span>'
+      : '';
 
     return `
       <div class="convo-row" data-date="${escapeHtml(c.date || '')}" title="点击查看当日明细">
         <div class="convo-top">
-          <div class="convo-title">${escapeHtml(title)}</div>
+          <div class="convo-title">${escapeHtml(title)}${poolTag}</div>
           <div class="convo-pct">${fmtPct(pctVal)} ${pctLabel}</div>
         </div>
         <div class="convo-meta">
@@ -772,14 +960,36 @@ function renderConversations(data) {
 function showDayTooltip(event, day) {
   const tt = $('tooltip');
   const wd = getWeekdayFromDate(day.date);
+  const isAllSplit =
+    state.selectedPool === 'all' &&
+    state.selectedModel === 'all' &&
+    Boolean(state.dashboard?.settings?.pools);
+  let topRowsHtml;
+  if (isAllSplit) {
+    const gemWkLimit = safeNum(state.dashboard.settings.pools.gemini?.weeklyLimitQu, 100);
+    const othWkLimit = safeNum(state.dashboard.settings.pools.other?.weeklyLimitQu, 40);
+    const gQu = safeNum(day.geminiQu, 0);
+    const oQu = safeNum(day.otherQu, 0);
+    const gPct = gemWkLimit > 0 ? (gQu / gemWkLimit) * 100 : 0;
+    const oPct = othWkLimit > 0 ? (oQu / othWkLimit) * 100 : 0;
+    topRowsHtml = `
+      <div class="tt-row"><span class="tt-key">Gemini 周占比</span><span class="tt-val">${fmtPct(gPct)}</span></div>
+      <div class="tt-row"><span class="tt-key">其他池 周占比</span><span class="tt-val">${fmtPct(oPct)}</span></div>
+      <div class="tt-row"><span class="tt-key">最高池 5h 峰值</span><span class="tt-val">${fmtPct(day.peakFiveHourPct)}</span></div>
+    `;
+  } else {
+    topRowsHtml = `
+      <div class="tt-row"><span class="tt-key">周额度占比</span><span class="tt-val">${fmtPct(day.weeklyPct)}</span></div>
+      <div class="tt-row"><span class="tt-key">5h 额度占比</span><span class="tt-val">${fmtPct(day.fiveHourPct)}</span></div>
+      <div class="tt-row"><span class="tt-key">当日 5h 峰值</span><span class="tt-val">${fmtPct(day.peakFiveHourPct)}</span></div>
+    `;
+  }
   tt.innerHTML = `
     <div class="tt-date">
       <span>${escapeHtml(day.date)}</span>
       <span style="color:var(--text-tertiary);font-weight:500;">${escapeHtml(wd)}</span>
     </div>
-    <div class="tt-row"><span class="tt-key">周额度占比</span><span class="tt-val">${fmtPct(day.weeklyPct)}</span></div>
-    <div class="tt-row"><span class="tt-key">5h 额度占比</span><span class="tt-val">${fmtPct(day.fiveHourPct)}</span></div>
-    <div class="tt-row"><span class="tt-key">当日 5h 峰值</span><span class="tt-val">${fmtPct(day.peakFiveHourPct)}</span></div>
+    ${topRowsHtml}
     <div class="tt-divider"></div>
     <div class="tt-row"><span class="tt-key">加权 QU</span><span class="tt-val">${fmtQu(day.qu)}</span></div>
     <div class="tt-row"><span class="tt-key">调用步数</span><span class="tt-val">${fmtInt(day.steps)}</span></div>
@@ -889,6 +1099,7 @@ async function openDayInspector(date) {
       name: 'app_get_day_detail',
       arguments: {
         date,
+        pool: state.selectedPool !== 'all' ? state.selectedPool : undefined,
         model: state.selectedModel !== 'all' ? state.selectedModel : undefined,
         timezone: state.dashboard?.timezone || undefined,
       },
@@ -911,13 +1122,16 @@ async function openDayInspector(date) {
 
 function renderDayInspector(detail) {
   const t = detail.totals || {};
+  const isAllSplit = detail.pool === 'all' && t.geminiWeeklyPct != null;
   $('inspector-title').textContent = `${detail.date} ${detail.weekday || getWeekdayFromDate(detail.date)} 明细`;
-  $('inspector-sub').textContent = `共 ${fmtInt(t.steps)} 步 · ${fmtCompact(t.totalTokens)} Tokens · ${fmtQu(t.qu)} QU`;
+  $('inspector-sub').textContent = isAllSplit
+    ? `共 ${fmtInt(t.steps)} 步 · ${fmtCompact(t.totalTokens)} Tokens · ${fmtQu(t.qu)} QU · Gemini 周 ${fmtPct(t.geminiWeeklyPct)} · 其他 周 ${fmtPct(t.otherWeeklyPct)}`
+    : `共 ${fmtInt(t.steps)} 步 · ${fmtCompact(t.totalTokens)} Tokens · ${fmtQu(t.qu)} QU`;
 
   $('inspector-stats').innerHTML = `
-    <div class="insp-stat"><div class="insp-stat-label">周额度 %</div><div class="insp-stat-value">${fmtPct(t.weeklyPct)}</div></div>
-    <div class="insp-stat"><div class="insp-stat-label">5h 额度 %</div><div class="insp-stat-value">${fmtPct(t.fiveHourPct)}</div></div>
-    <div class="insp-stat"><div class="insp-stat-label">5h 峰值 %</div><div class="insp-stat-value">${fmtPct(t.peakFiveHourPct)}</div></div>
+    <div class="insp-stat"><div class="insp-stat-label">${isAllSplit ? '最高池周 %' : '周额度 %'}</div><div class="insp-stat-value">${fmtPct(t.weeklyPct)}</div></div>
+    <div class="insp-stat"><div class="insp-stat-label">${isAllSplit ? '最高池 5h %' : '5h 额度 %'}</div><div class="insp-stat-value">${fmtPct(t.fiveHourPct)}</div></div>
+    <div class="insp-stat"><div class="insp-stat-label">${isAllSplit ? '最高池 5h 峰值 %' : '5h 峰值 %'}</div><div class="insp-stat-value">${fmtPct(t.peakFiveHourPct)}</div></div>
     <div class="insp-stat"><div class="insp-stat-label">输入 / 缓存 / 输出</div><div class="insp-stat-value" style="font-size:11.5px;">${fmtCompact(t.inputTokens)} / ${fmtCompact(t.cacheReadTokens)} / ${fmtCompact(t.outputTokens)}</div></div>
   `;
 
@@ -961,7 +1175,7 @@ function renderDayInspector(detail) {
     mHost.innerHTML = models.map((m) => `
       <div class="model-row">
         <div class="model-row-top">
-          <span class="model-name">${escapeHtml(m.label || m.id)}</span>
+          <span class="model-name">${escapeHtml(m.label || m.id)}${m.pool === 'other' ? '<span class="model-pool-tag is-other">其他</span>' : '<span class="model-pool-tag is-gemini">Gemini</span>'}</span>
           <span class="model-share">${fmtPct(m.sharePct)}</span>
         </div>
         <div class="model-row-meta">
@@ -984,10 +1198,17 @@ function renderDayInspector(detail) {
       const subBadge = safeNum(c.subagentCount, 0) > 0
         ? `<span class="badge-subagent">含 ${fmtInt(c.subagentCount)} 子任务</span>`
         : '';
+      const poolTag = detail.pool === 'all' && c.pool
+        ? c.pool === 'other'
+          ? '<span class="model-pool-tag is-other">其他</span>'
+          : c.pool === 'mixed'
+            ? '<span class="model-pool-tag is-mixed">双池</span>'
+            : '<span class="model-pool-tag is-gemini">Gemini</span>'
+        : '';
       return `
         <div class="convo-row" style="cursor:default;">
           <div class="convo-top">
-            <span class="convo-title">${escapeHtml(title)}</span>
+            <span class="convo-title">${escapeHtml(title)}${poolTag}</span>
             <span class="convo-pct">${fmtPct(c.weeklyPct)} 周</span>
           </div>
           <div class="convo-meta">
@@ -1012,17 +1233,40 @@ function closeDayInspector() {
 }
 
 // ---------------- Modal / Calibration ----------------
+function getPoolLimitSettings(settings, poolId) {
+  const poolObj = settings?.pools?.[poolId];
+  if (poolObj) {
+    return {
+      fiveHourLimitQu: poolObj.fiveHourLimitQu,
+      weeklyLimitQu: poolObj.weeklyLimitQu,
+    };
+  }
+  if (poolId === 'other') {
+    return {
+      fiveHourLimitQu: settings?.otherFiveHourLimitQu ?? 10,
+      weeklyLimitQu: settings?.otherWeeklyLimitQu ?? 40,
+    };
+  }
+  return {
+    fiveHourLimitQu: settings?.fiveHourLimitQu ?? 25,
+    weeklyLimitQu: settings?.weeklyLimitQu ?? 100,
+  };
+}
+
 function openSettingsModal() {
   const s = state.dashboard?.settings || {};
   const preset = s.planPreset === 'ultra' ? 'ultra5x' : (s.planPreset || 'pro');
-  const limFh = s.fiveHourLimitQu != null ? Number(Number(s.fiveHourLimitQu).toFixed(2)) : '';
-  const limWk = s.weeklyLimitQu != null ? Number(Number(s.weeklyLimitQu).toFixed(2)) : '';
+  const calPool = state.selectedPool === 'other' ? 'other' : 'gemini';
+  const poolLimits = getPoolLimitSettings(s, calPool);
+  const limFh = poolLimits.fiveHourLimitQu != null ? Number(Number(poolLimits.fiveHourLimitQu).toFixed(2)) : '';
+  const limWk = poolLimits.weeklyLimitQu != null ? Number(Number(poolLimits.weeklyLimitQu).toFixed(2)) : '';
   const wkMode = s.weeklyMode === 'fixedWeekly' ? 'fixedWeekly' : 'rolling7d';
   const resetDay = String(s.weeklyResetDay ?? 1);
   const resetHour = String(s.weeklyResetHour ?? 0);
 
   modalInitial = {
     planPreset: preset,
+    calPool,
     fiveHourLimitQu: String(limFh),
     weeklyLimitQu: String(limWk),
     weeklyMode: wkMode,
@@ -1033,6 +1277,7 @@ function openSettingsModal() {
   manualLimitDirtyWk = false;
 
   $('cfg-preset').value = preset;
+  $('cfg-cal-pool').value = calPool;
   $('cfg-obs-fh').value = '';
   $('cfg-obs-wk').value = '';
   $('cfg-limit-fh').value = limFh;
@@ -1073,8 +1318,14 @@ function setModalFeedback(msg, kind = 'ok', warnings = []) {
   el.innerHTML = `<div>${escapeHtml(msg)}</div>${warnHtml}`;
 }
 
+function switchPool(pool) {
+  const nextPool = pool === 'gemini' || pool === 'other' ? pool : 'all';
+  if (state.busy || nextPool === state.selectedPool) return;
+  callRefresh({ pool: nextPool, model: 'all', forceRescan: false });
+}
+
 // ---------------- Server Actions ----------------
-async function callRefresh({ model, forceRescan = false } = {}) {
+async function callRefresh({ pool, model, forceRescan = false } = {}) {
   if (state.previewMode || !state.connected) {
     setBanner('当前为本地预览模式，刷新需要连接到 Antigravity MCP 服务。', 'warn');
     return;
@@ -1082,8 +1333,10 @@ async function callRefresh({ model, forceRescan = false } = {}) {
   setBusy(true);
   setBanner(forceRescan ? '正在全量重扫本地日志...' : '正在刷新用量数据...', 'info');
   try {
+    const targetPool = pool !== undefined ? pool : state.selectedPool;
     const targetModel = model !== undefined ? model : state.selectedModel;
     const args = {
+      pool: targetPool !== 'all' ? targetPool : undefined,
       model: targetModel !== 'all' ? targetModel : undefined,
       timezone: state.dashboard?.timezone || undefined,
       forceRescan: Boolean(forceRescan),
@@ -1117,14 +1370,16 @@ async function handleSaveSettings(event) {
     return;
   }
 
+  const preset = $('cfg-preset').value;
+  const calPool = $('cfg-cal-pool').value === 'other' ? 'other' : 'gemini';
   const payload = {
+    pool: calPool,
+    viewPool: state.selectedPool,
     weeklyMode: $('cfg-wk-mode').value,
     weeklyResetDay: Number($('cfg-reset-day').value),
     weeklyResetHour: Number($('cfg-reset-hour').value),
     timezone: state.dashboard?.timezone || undefined,
   };
-
-  const preset = $('cfg-preset').value;
   const obsFh = $('cfg-obs-fh').value.trim();
   const obsWk = $('cfg-obs-wk').value.trim();
   const limFh = $('cfg-limit-fh').value.trim();
@@ -1157,17 +1412,23 @@ async function handleSaveSettings(event) {
     if (unwrapped?.dashboard) {
       state.dashboard = unwrapped.dashboard;
       renderAll();
+      if (state.selectedDate) {
+        openDayInspector(state.selectedDate);
+      }
       const s = unwrapped.dashboard.settings || {};
       const nextPreset = s.planPreset === 'ultra' ? 'ultra5x' : (s.planPreset || 'pro');
-      const nextLimFh = s.fiveHourLimitQu != null ? Number(Number(s.fiveHourLimitQu).toFixed(2)) : '';
-      const nextLimWk = s.weeklyLimitQu != null ? Number(Number(s.weeklyLimitQu).toFixed(2)) : '';
+      const nextPoolLimits = getPoolLimitSettings(s, calPool);
+      const nextLimFh = nextPoolLimits.fiveHourLimitQu != null ? Number(Number(nextPoolLimits.fiveHourLimitQu).toFixed(2)) : '';
+      const nextLimWk = nextPoolLimits.weeklyLimitQu != null ? Number(Number(nextPoolLimits.weeklyLimitQu).toFixed(2)) : '';
       $('cfg-preset').value = nextPreset;
+      $('cfg-cal-pool').value = calPool;
       $('cfg-limit-fh').value = nextLimFh;
       $('cfg-limit-wk').value = nextLimWk;
       $('cfg-obs-fh').value = '';
       $('cfg-obs-wk').value = '';
       modalInitial = {
         planPreset: nextPreset,
+        calPool,
         fiveHourLimitQu: String(nextLimFh),
         weeklyLimitQu: String(nextLimWk),
         weeklyMode: s.weeklyMode === 'fixedWeekly' ? 'fixedWeekly' : 'rolling7d',
@@ -1214,6 +1475,11 @@ function bindEvents() {
     });
   });
 
+  // Pool switcher tabs
+  document.querySelectorAll('.pool-tab[data-pool]').forEach((btn) => {
+    btn.addEventListener('click', () => switchPool(btn.dataset.pool));
+  });
+
   // Model filter
   $('model-filter').addEventListener('change', (e) => {
     state.selectedModel = e.target.value || 'all';
@@ -1231,15 +1497,35 @@ function bindEvents() {
     if (e.target === $('modal-backdrop')) closeSettingsModal();
   });
 
-  // Preset & manual limit tracking in modal
+  // Preset, pool, & manual limit tracking in modal
   $('cfg-preset').addEventListener('change', (e) => {
     manualLimitDirtyFh = false;
     manualLimitDirtyWk = false;
-    const presetLimits = PRESET_LIMITS[e.target.value];
+    const calPool = $('cfg-cal-pool').value === 'other' ? 'other' : 'gemini';
+    const table = calPool === 'other' ? OTHER_PRESET_LIMITS : PRESET_LIMITS;
+    const presetLimits = table[e.target.value];
     if (presetLimits) {
       $('cfg-limit-fh').value = presetLimits.fiveHourLimitQu;
       $('cfg-limit-wk').value = presetLimits.weeklyLimitQu;
     }
+  });
+  $('cfg-cal-pool').addEventListener('change', (e) => {
+    manualLimitDirtyFh = false;
+    manualLimitDirtyWk = false;
+    const calPool = e.target.value === 'other' ? 'other' : 'gemini';
+    const s = state.dashboard?.settings || {};
+    const preset = $('cfg-preset').value;
+    const table = calPool === 'other' ? OTHER_PRESET_LIMITS : PRESET_LIMITS;
+    if (modalInitial && preset !== modalInitial.planPreset && table[preset]) {
+      $('cfg-limit-fh').value = table[preset].fiveHourLimitQu;
+      $('cfg-limit-wk').value = table[preset].weeklyLimitQu;
+    } else {
+      const lims = getPoolLimitSettings(s, calPool);
+      $('cfg-limit-fh').value = lims.fiveHourLimitQu != null ? Number(Number(lims.fiveHourLimitQu).toFixed(2)) : '';
+      $('cfg-limit-wk').value = lims.weeklyLimitQu != null ? Number(Number(lims.weeklyLimitQu).toFixed(2)) : '';
+    }
+    $('cfg-obs-fh').value = '';
+    $('cfg-obs-wk').value = '';
   });
   $('cfg-limit-fh').addEventListener('input', () => {
     manualLimitDirtyFh = true;
@@ -1308,6 +1594,7 @@ const app = new App({ name: 'Antigravity 用量热力图', version: '1.0.1' }, {
 
 // Register all handlers BEFORE app.connect() so no notification is missed
 app.ontoolinput = ({ arguments: args } = {}) => {
+  if (args?.pool) state.selectedPool = args.pool;
   if (args?.model) state.selectedModel = args.model;
   setLoading(true, '正在计算 Antigravity 用量热力图...');
 };

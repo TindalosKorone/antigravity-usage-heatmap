@@ -11,11 +11,21 @@ export const PLAN_PRESETS = {
   ultra20x: { fiveHourLimitQu: 500, weeklyLimitQu: 2000 },
 };
 
+export const OTHER_PLAN_PRESETS = {
+  free: { fiveHourLimitQu: 2, weeklyLimitQu: 8 },
+  pro: { fiveHourLimitQu: 10, weeklyLimitQu: 40 },
+  ultra5x: { fiveHourLimitQu: 50, weeklyLimitQu: 200 },
+  ultra20x: { fiveHourLimitQu: 200, weeklyLimitQu: 800 },
+};
+
+export const QUOTA_POOLS = ['gemini', 'other'];
+
 const WEEKDAY_MAP = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
 const WEEKDAY_LABELS_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 
 const tzContextCache = new Map();
 const modelFamilyCache = new Map();
+const modelPoolCache = new Map();
 const modelLabelCache = new Map();
 const flattenedEventsCache = new Map();
 const weakEventsCache = new WeakMap();
@@ -185,6 +195,44 @@ function zonedLocalToUtcMs(year, month, day, hour, minute, tz) {
   return guess;
 }
 
+export function classifyQuotaPool(modelId) {
+  const key = String(modelId || 'legacy');
+  const cached = modelPoolCache.get(key);
+  if (cached !== undefined) return cached;
+  const id = key.toLowerCase();
+  let pool;
+  if (
+    id.includes('claude') ||
+    id.includes('anthropic') ||
+    id.includes('opus') ||
+    id.includes('sonnet') ||
+    id.includes('haiku') ||
+    id.includes('gpt') ||
+    id.includes('openai') ||
+    id.includes('codex') ||
+    /(^|[-_/])o[134]($|[-_])/.test(id)
+  ) {
+    pool = 'other';
+  } else if (
+    id === 'legacy' ||
+    id === 'checkpoint' ||
+    id.includes('gemini') ||
+    id.includes('neon') ||
+    id.includes('carbon') ||
+    id.includes('helium') ||
+    id.includes('hydrogen') ||
+    id.includes('flash') ||
+    id.includes('orchestrator')
+  ) {
+    pool = 'gemini';
+  } else {
+    pool = 'other';
+  }
+  if (modelPoolCache.size > 512) modelPoolCache.clear();
+  modelPoolCache.set(key, pool);
+  return pool;
+}
+
 export function classifyModelFamily(modelId) {
   const key = String(modelId || 'legacy');
   const cached = modelFamilyCache.get(key);
@@ -315,8 +363,9 @@ function getFlattenedEvents(parsedData, settings) {
       let mm = modelMetaCache.get(model);
       if (!mm) {
         const family = classifyModelFamily(model);
+        const pool = classifyQuotaPool(model);
         const weight = getModelWeight(model, weights);
-        mm = { family, weight };
+        mm = { family, pool, weight };
         modelMetaCache.set(model, mm);
       }
 
@@ -329,6 +378,7 @@ function getFlattenedEvents(parsedData, settings) {
         tsMs,
         model,
         family: mm.family,
+        pool: mm.pool,
         weight: mm.weight,
         steps,
         inputTokens,
@@ -499,7 +549,7 @@ function computeStreaks(activeDatesSorted, todayDate) {
   return { currentStreak: current, longestStreak: longest };
 }
 
-function buildConversationList(events, metadata, fiveHourLimitQu, weeklyLimitQu, tzCtx, limit = 15) {
+function buildConversationList(events, metadata, geminiLimits, otherLimits, tzCtx, limit = 15) {
   const byRoot = new Map();
   for (let i = 0; i < events.length; i += 1) {
     const ev = events[i];
@@ -509,14 +559,19 @@ function buildConversationList(events, metadata, fiveHourLimitQu, weeklyLimitQu,
         id: ev.rootId,
         steps: 0,
         qu: 0,
+        geminiQu: 0,
+        otherQu: 0,
         totalTokens: 0,
         lastTsMs: ev.tsMs,
         subagents: new Set(),
       };
       byRoot.set(ev.rootId, entry);
     }
+    const isOther = (ev.pool || classifyQuotaPool(ev.model)) === 'other';
     entry.steps += ev.steps;
     entry.qu += ev.qu;
+    if (isOther) entry.otherQu += ev.qu;
+    else entry.geminiQu += ev.qu;
     entry.totalTokens += ev.totalTokens;
     if (ev.tsMs > entry.lastTsMs) entry.lastTsMs = ev.tsMs;
     if (ev.isSubagent) entry.subagents.add(ev.convId);
@@ -527,16 +582,47 @@ function buildConversationList(events, metadata, fiveHourLimitQu, weeklyLimitQu,
     const meta = metadata[entry.id] || {};
     const title = meta.title || entry.id.slice(0, 8);
     const lastModifiedAt = meta.lastModifiedAt || new Date(entry.lastTsMs).toISOString();
+    const pool =
+      entry.otherQu > 0 && entry.geminiQu === 0
+        ? 'other'
+        : entry.geminiQu > 0 && entry.otherQu > 0
+          ? 'mixed'
+          : 'gemini';
+    let weeklyPct;
+    let fiveHourPct;
+    if (pool === 'other') {
+      weeklyPct = round((entry.qu / otherLimits.weeklyLimitQu) * 100, 2);
+      fiveHourPct = round((entry.qu / otherLimits.fiveHourLimitQu) * 100, 2);
+    } else if (pool === 'mixed') {
+      weeklyPct = round(
+        Math.max(
+          (entry.geminiQu / geminiLimits.weeklyLimitQu) * 100,
+          (entry.otherQu / otherLimits.weeklyLimitQu) * 100
+        ),
+        2
+      );
+      fiveHourPct = round(
+        Math.max(
+          (entry.geminiQu / geminiLimits.fiveHourLimitQu) * 100,
+          (entry.otherQu / otherLimits.fiveHourLimitQu) * 100
+        ),
+        2
+      );
+    } else {
+      weeklyPct = round((entry.qu / geminiLimits.weeklyLimitQu) * 100, 2);
+      fiveHourPct = round((entry.qu / geminiLimits.fiveHourLimitQu) * 100, 2);
+    }
     list.push({
       id: entry.id,
       title,
+      pool,
       date: getLocalDateStr(entry.lastTsMs, tzCtx),
       lastModifiedAt,
       projectId: meta.projectId || '',
       steps: entry.steps,
       qu: round(entry.qu, 3),
-      weeklyPct: round((entry.qu / weeklyLimitQu) * 100, 2),
-      fiveHourPct: round((entry.qu / fiveHourLimitQu) * 100, 2),
+      weeklyPct,
+      fiveHourPct,
       totalTokens: entry.totalTokens,
       subagentCount: entry.subagents.size,
     });
@@ -546,7 +632,7 @@ function buildConversationList(events, metadata, fiveHourLimitQu, weeklyLimitQu,
   return list.slice(0, limit);
 }
 
-function buildModelBreakdown(events, totalQu, weeklyLimitQu) {
+function buildModelBreakdown(events, totalQu, geminiWeeklyLimitQu, otherWeeklyLimitQu = geminiWeeklyLimitQu) {
   const byModel = new Map();
   for (let i = 0; i < events.length; i += 1) {
     const ev = events[i];
@@ -555,6 +641,7 @@ function buildModelBreakdown(events, totalQu, weeklyLimitQu) {
       m = {
         id: ev.model,
         family: ev.family,
+        pool: ev.pool || classifyQuotaPool(ev.model),
         label: formatModelLabel(ev.model),
         weight: ev.weight,
         steps: 0,
@@ -577,9 +664,11 @@ function buildModelBreakdown(events, totalQu, weeklyLimitQu) {
   const models = [];
   for (const m of byModel.values()) {
     const denom = m.inputTokens + m.cacheReadTokens;
+    const poolWeeklyLimit = m.pool === 'other' ? otherWeeklyLimitQu : geminiWeeklyLimitQu;
     models.push({
       id: m.id,
       family: m.family,
+      pool: m.pool,
       label: m.label,
       weight: m.weight,
       steps: m.steps,
@@ -589,7 +678,7 @@ function buildModelBreakdown(events, totalQu, weeklyLimitQu) {
       totalTokens: m.totalTokens,
       qu: round(m.qu, 3),
       sharePct: totalQu > 0 ? round((m.qu / totalQu) * 100, 2) : 0,
-      weeklyPct: round((m.qu / weeklyLimitQu) * 100, 2),
+      weeklyPct: round((m.qu / poolWeeklyLimit) * 100, 2),
       cacheHitRate: denom > 0 ? round((m.cacheReadTokens / denom) * 100, 2) : 0,
     });
   }
@@ -597,19 +686,29 @@ function buildModelBreakdown(events, totalQu, weeklyLimitQu) {
   return models;
 }
 
-export function getEffectiveLimits(allEvents, settings, precomputedPeaks = null) {
-  let fiveHourLimitQu = Number(settings.fiveHourLimitQu) > 0 ? Number(settings.fiveHourLimitQu) : 25;
-  let weeklyLimitQu = Number(settings.weeklyLimitQu) > 0 ? Number(settings.weeklyLimitQu) : 100;
+export function getEffectiveLimits(allEvents, settings, precomputedPeaks = null, pool = 'gemini') {
+  const isOther = pool === 'other';
+  const defaultFh = isOther ? OTHER_PLAN_PRESETS.pro.fiveHourLimitQu : PLAN_PRESETS.pro.fiveHourLimitQu;
+  const defaultWk = isOther ? OTHER_PLAN_PRESETS.pro.weeklyLimitQu : PLAN_PRESETS.pro.weeklyLimitQu;
+  const rawFh = isOther ? settings.otherFiveHourLimitQu : settings.fiveHourLimitQu;
+  const rawWk = isOther ? settings.otherWeeklyLimitQu : settings.weeklyLimitQu;
+
+  let fiveHourLimitQu = Number(rawFh) > 0 ? Number(rawFh) : defaultFh;
+  let weeklyLimitQu = Number(rawWk) > 0 ? Number(rawWk) : defaultWk;
   let allPeak5hQu = precomputedPeaks?.peaks5h?.peakQu ?? 0;
   let allPeak7dQu = precomputedPeaks?.peaks7d?.peakQu ?? 0;
 
   if (settings.planPreset === 'auto') {
-    const peaks5h = precomputedPeaks?.peaks5h || computeSlidingWindowPeaks(allEvents, FIVE_HOUR_MS, null);
-    const peaks7d = precomputedPeaks?.peaks7d || computeSlidingWindowPeaks(allEvents, SEVEN_DAYS_MS, null);
+    const poolEvents =
+      precomputedPeaks?.peaks5h && precomputedPeaks?.peaks7d
+        ? allEvents
+        : allEvents.filter((ev) => (ev.pool || classifyQuotaPool(ev.model)) === pool);
+    const peaks5h = precomputedPeaks?.peaks5h || computeSlidingWindowPeaks(poolEvents, FIVE_HOUR_MS, null);
+    const peaks7d = precomputedPeaks?.peaks7d || computeSlidingWindowPeaks(poolEvents, SEVEN_DAYS_MS, null);
     allPeak5hQu = peaks5h.peakQu;
     allPeak7dQu = peaks7d.peakQu;
-    fiveHourLimitQu = Math.max(5, Math.round(allPeak5hQu * 1.15));
-    weeklyLimitQu = Math.max(20, Math.round(allPeak7dQu * 1.15));
+    fiveHourLimitQu = Math.max(isOther ? 2 : 5, Math.round(allPeak5hQu * 1.15));
+    weeklyLimitQu = Math.max(isOther ? 8 : 20, Math.round(allPeak7dQu * 1.15));
   }
 
   return {
@@ -620,7 +719,137 @@ export function getEffectiveLimits(allEvents, settings, precomputedPeaks = null)
   };
 }
 
-export function computeCalibrationMetrics(parsedData, settings, nowMs = Date.now(), needPeaks = false) {
+function computePoolSummary(poolId, poolEvents, limits, settings, tzCtx, nowMs, winMeta, precomputedPeaks = null) {
+  const { fiveHourStartMs, fiveHourEndMs, weeklyStartMs, weeklyEndMs, weeklyMode, weeklyNextResetAt, todayDate } = winMeta;
+  const fhLimit = limits.fiveHourLimitQu;
+  const wkLimit = limits.weeklyLimitQu;
+
+  const peaks5h = precomputedPeaks?.peaks5h || computeSlidingWindowPeaks(poolEvents, FIVE_HOUR_MS, null);
+  const peaks7d = precomputedPeaks?.peaks7d || computeSlidingWindowPeaks(poolEvents, SEVEN_DAYS_MS, null);
+
+  let fhQu = 0, fhSteps = 0, fhInput = 0, fhCache = 0, fhOutput = 0, fhEarliestTs = null;
+  let wkQu = 0, wkSteps = 0, wkInput = 0, wkCache = 0, wkOutput = 0, wkEarliestTs = null;
+  let tdQu = 0, tdSteps = 0, tdInput = 0, tdCache = 0, tdOutput = 0;
+  let totalSteps = 0, totalInput = 0, totalCache = 0, totalOutput = 0, totalQu = 0;
+  const activeDates = new Set();
+
+  for (let i = 0; i < poolEvents.length; i += 1) {
+    const ev = poolEvents[i];
+    totalSteps += ev.steps;
+    totalInput += ev.inputTokens;
+    totalCache += ev.cacheReadTokens;
+    totalOutput += ev.outputTokens;
+    totalQu += ev.qu;
+
+    if (ev.tsMs >= fiveHourStartMs && ev.tsMs <= fiveHourEndMs) {
+      if (fhEarliestTs === null) fhEarliestTs = ev.tsMs;
+      fhQu += ev.qu;
+      fhSteps += ev.steps;
+      fhInput += ev.inputTokens;
+      fhCache += ev.cacheReadTokens;
+      fhOutput += ev.outputTokens;
+    }
+    if (ev.tsMs >= weeklyStartMs && ev.tsMs <= weeklyEndMs) {
+      if (wkEarliestTs === null) wkEarliestTs = ev.tsMs;
+      wkQu += ev.qu;
+      wkSteps += ev.steps;
+      wkInput += ev.inputTokens;
+      wkCache += ev.cacheReadTokens;
+      wkOutput += ev.outputTokens;
+    }
+    const dateStr = getLocalDateStr(ev.tsMs, tzCtx);
+    activeDates.add(dateStr);
+    if (dateStr === todayDate) {
+      tdQu += ev.qu;
+      tdSteps += ev.steps;
+      tdInput += ev.inputTokens;
+      tdCache += ev.cacheReadTokens;
+      tdOutput += ev.outputTokens;
+    }
+  }
+
+  const fhUsedPct = round((fhQu / fhLimit) * 100, 2);
+  const fhRemainingPct = round(Math.max(0, 100 - fhUsedPct), 2);
+  const nextRecoveryMs = fhEarliestTs ? Math.max(0, fhEarliestTs + FIVE_HOUR_MS - nowMs) : 0;
+  const nextRecoveryAt = fhEarliestTs ? new Date(fhEarliestTs + FIVE_HOUR_MS).toISOString() : null;
+
+  const wkUsedPct = round((wkQu / wkLimit) * 100, 2);
+  const wkRemainingPct = round(Math.max(0, 100 - wkUsedPct), 2);
+  const elapsedDays =
+    weeklyMode === 'fixedWeekly'
+      ? Math.max(1, Math.min(7, (nowMs - weeklyStartMs) / DAY_MS))
+      : 7;
+  const dailyAverageQu = round(wkQu / elapsedDays, 3);
+  const dailyAveragePct = round((dailyAverageQu / wkLimit) * 100, 2);
+  const projected7dPct = round(dailyAveragePct * 7, 2);
+  const nextResetAt =
+    weeklyMode === 'rolling7d'
+      ? wkEarliestTs
+        ? new Date(wkEarliestTs + SEVEN_DAYS_MS).toISOString()
+        : null
+      : weeklyNextResetAt;
+
+  const cacheDenom = totalInput + totalCache;
+  const todayPeak5hQu = peaks5h.peakByDate?.get(todayDate) || 0;
+
+  return {
+    id: poolId,
+    label: poolId === 'gemini' ? 'Gemini 额度池' : '其他模型池 (Claude / GPT)',
+    fiveHour: {
+      usedQu: round(fhQu, 3),
+      limitQu: fhLimit,
+      usedPct: fhUsedPct,
+      remainingPct: fhRemainingPct,
+      steps: fhSteps,
+      inputTokens: fhInput,
+      cacheReadTokens: fhCache,
+      outputTokens: fhOutput,
+      totalTokens: fhInput + fhCache + fhOutput,
+      nextRecoveryInSeconds: Math.round(nextRecoveryMs / 1000),
+      nextRecoveryAt,
+      peakHistoricalQu: peaks5h.peakQu,
+      peakHistoricalAt: peaks5h.peakAt,
+    },
+    weekly: {
+      mode: weeklyMode,
+      usedQu: round(wkQu, 3),
+      limitQu: wkLimit,
+      usedPct: wkUsedPct,
+      remainingPct: wkRemainingPct,
+      steps: wkSteps,
+      inputTokens: wkInput,
+      cacheReadTokens: wkCache,
+      outputTokens: wkOutput,
+      totalTokens: wkInput + wkCache + wkOutput,
+      dailyAverageQu,
+      dailyAveragePct,
+      projected7dPct,
+      peakHistoricalQu: peaks7d.peakQu,
+      peakHistoricalAt: peaks7d.peakAt,
+      nextResetAt,
+    },
+    today: {
+      date: todayDate,
+      qu: round(tdQu, 3),
+      weeklyPct: round((tdQu / wkLimit) * 100, 2),
+      fiveHourPct: round((tdQu / fhLimit) * 100, 2),
+      peakFiveHourPct: round((todayPeak5hQu / fhLimit) * 100, 2),
+      steps: tdSteps,
+      totalTokens: tdInput + tdCache + tdOutput,
+    },
+    totals: {
+      activeDays: activeDates.size,
+      steps: totalSteps,
+      totalTokens: totalInput + totalCache + totalOutput,
+      totalQu: round(totalQu, 3),
+      cacheHitRate: cacheDenom > 0 ? round((totalCache / cacheDenom) * 100, 2) : 0,
+    },
+    calibratedFiveHour: Boolean(poolId === 'other' ? settings.calibratedOtherFiveHour : settings.calibratedFiveHour),
+    calibratedWeekly: Boolean(poolId === 'other' ? settings.calibratedOtherWeekly : settings.calibratedWeekly),
+  };
+}
+
+export function computeCalibrationMetrics(parsedData, settings, nowMs = Date.now(), needPeaks = false, pool = 'gemini') {
   const tzCtx = getTzContext(settings.timezone);
   const tz = tzCtx.tz;
   const allEvents = getFlattenedEvents(parsedData, settings);
@@ -639,31 +868,52 @@ export function computeCalibrationMetrics(parsedData, settings, nowMs = Date.now
   const startMs = Math.min(fiveHourStartMs, weeklyStartMs);
   const startIdx = lowerBoundTs(allEvents, startMs);
 
-  let fiveHourUsedQu = 0;
-  let weeklyUsedQu = 0;
+  let gemFh = 0, gemWk = 0;
+  let othFh = 0, othWk = 0;
   for (let i = startIdx; i < allEvents.length; i += 1) {
     const ev = allEvents[i];
     if (ev.tsMs > nowMs && ev.tsMs > weeklyEndMs) break;
+    const isOther = (ev.pool || classifyQuotaPool(ev.model)) === 'other';
     if (ev.tsMs >= fiveHourStartMs && ev.tsMs <= nowMs) {
-      fiveHourUsedQu += ev.qu;
+      if (isOther) othFh += ev.qu;
+      else gemFh += ev.qu;
     }
     if (ev.tsMs >= weeklyStartMs && ev.tsMs <= weeklyEndMs) {
-      weeklyUsedQu += ev.qu;
+      if (isOther) othWk += ev.qu;
+      else gemWk += ev.qu;
     }
   }
 
-  let peak5hQu = 0;
-  let peak7dQu = 0;
+  let gemPeak5h = 0, gemPeak7d = 0;
+  let othPeak5h = 0, othPeak7d = 0;
   if (needPeaks) {
-    peak5hQu = computeSlidingWindowPeaks(allEvents, FIVE_HOUR_MS, null).peakQu;
-    peak7dQu = computeSlidingWindowPeaks(allEvents, SEVEN_DAYS_MS, null).peakQu;
+    const gemEvents = allEvents.filter((ev) => (ev.pool || classifyQuotaPool(ev.model)) !== 'other');
+    const othEvents = allEvents.filter((ev) => (ev.pool || classifyQuotaPool(ev.model)) === 'other');
+    gemPeak5h = computeSlidingWindowPeaks(gemEvents, FIVE_HOUR_MS, null).peakQu;
+    gemPeak7d = computeSlidingWindowPeaks(gemEvents, SEVEN_DAYS_MS, null).peakQu;
+    othPeak5h = computeSlidingWindowPeaks(othEvents, FIVE_HOUR_MS, null).peakQu;
+    othPeak7d = computeSlidingWindowPeaks(othEvents, SEVEN_DAYS_MS, null).peakQu;
   }
 
+  const byPool = {
+    gemini: {
+      fiveHourUsedQu: round(gemFh, 3),
+      weeklyUsedQu: round(gemWk, 3),
+      peak5hQu: gemPeak5h,
+      peak7dQu: gemPeak7d,
+    },
+    other: {
+      fiveHourUsedQu: round(othFh, 3),
+      weeklyUsedQu: round(othWk, 3),
+      peak5hQu: othPeak5h,
+      peak7dQu: othPeak7d,
+    },
+  };
+  const selected = pool === 'other' ? byPool.other : byPool.gemini;
+
   return {
-    fiveHourUsedQu: round(fiveHourUsedQu, 3),
-    weeklyUsedQu: round(weeklyUsedQu, 3),
-    peak5hQu,
-    peak7dQu,
+    ...selected,
+    byPool,
   };
 }
 
@@ -675,86 +925,25 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
       ? settings.timezone
       : 'UTC';
   const tzCtx = getTzContext(tz);
-  const modelFilter = options.model && options.model !== 'all' ? String(options.model) : 'all';
+  const poolFilter = options.pool === 'gemini' || options.pool === 'other' ? options.pool : 'all';
+  let modelFilter = options.model && options.model !== 'all' ? String(options.model) : 'all';
+
+  if (modelFilter !== 'all' && poolFilter !== 'all' && classifyQuotaPool(modelFilter) !== poolFilter) {
+    modelFilter = 'all';
+  }
 
   const allEvents = getFlattenedEvents(parsedData, settings);
-
-  // Available models from all events
-  const modelSummaryMap = new Map();
-  let allTotalQu = 0;
-  let allTotalSteps = 0;
+  const geminiEvents = [];
+  const otherEvents = [];
   for (let i = 0; i < allEvents.length; i += 1) {
     const ev = allEvents[i];
-    allTotalQu += ev.qu;
-    allTotalSteps += ev.steps;
-    let entry = modelSummaryMap.get(ev.model);
-    if (!entry) {
-      entry = {
-        id: ev.model,
-        label: formatModelLabel(ev.model),
-        family: ev.family,
-        weight: ev.weight,
-        steps: 0,
-        qu: 0,
-      };
-      modelSummaryMap.set(ev.model, entry);
-    }
-    entry.steps += ev.steps;
-    entry.qu += ev.qu;
+    if ((ev.pool || classifyQuotaPool(ev.model)) === 'other') otherEvents.push(ev);
+    else geminiEvents.push(ev);
   }
-  const modelListSorted = [...modelSummaryMap.values()]
-    .map((m) => ({ ...m, qu: round(m.qu, 3) }))
-    .sort((a, b) => b.qu - a.qu);
-
-  const availableModels = [
-    {
-      id: 'all',
-      label: '全部模型',
-      family: 'all',
-      weight: 1,
-      steps: allTotalSteps,
-      qu: round(allTotalQu, 3),
-    },
-    ...modelListSorted,
-  ];
-
-  // Filtered events
-  const events =
-    modelFilter === 'all' ? allEvents : allEvents.filter((ev) => ev.model === modelFilter);
 
   const todayDate = getLocalDateStr(nowMs, tzCtx);
-
-  // Sliding window peaks (filtered); reuse when unfiltered so auto preset does zero duplicate work
-  const peaks5h = computeSlidingWindowPeaks(events, FIVE_HOUR_MS, tzCtx);
-  const peaks7d = computeSlidingWindowPeaks(events, SEVEN_DAYS_MS, null);
-  const { fiveHourLimitQu, weeklyLimitQu } = getEffectiveLimits(
-    allEvents,
-    settings,
-    modelFilter === 'all' ? { peaks5h, peaks7d } : null
-  );
-
-  // 5-hour current window
   const fiveHourStartMs = nowMs - FIVE_HOUR_MS;
   const fiveHourEndMs = nowMs;
-  const bucketCount = 30;
-  const bucketMs = FIVE_HOUR_MS / bucketCount; // 10 minutes
-  const buckets = Array.from({ length: bucketCount }, (_, idx) => {
-    const startMs = fiveHourStartMs + idx * bucketMs;
-    return {
-      startAt: new Date(startMs).toISOString(),
-      label: formatLocalHHMM(startMs, tz),
-      qu: 0,
-      pct: 0,
-      steps: 0,
-    };
-  });
-
-  let fhQu = 0;
-  let fhSteps = 0;
-  let fhInput = 0;
-  let fhCache = 0;
-  let fhOutput = 0;
-  let fhEarliestTs = null;
 
   // Weekly window
   const weeklyMode = settings.weeklyMode === 'fixedWeekly' ? 'fixedWeekly' : 'rolling7d';
@@ -782,9 +971,141 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
     }
   }
 
+  const geminiPeaks5h = computeSlidingWindowPeaks(geminiEvents, FIVE_HOUR_MS, tzCtx);
+  const geminiPeaks7d = computeSlidingWindowPeaks(geminiEvents, SEVEN_DAYS_MS, null);
+  const otherPeaks5h = computeSlidingWindowPeaks(otherEvents, FIVE_HOUR_MS, tzCtx);
+  const otherPeaks7d = computeSlidingWindowPeaks(otherEvents, SEVEN_DAYS_MS, null);
+
+  const geminiPeakBundle = { peaks5h: geminiPeaks5h, peaks7d: geminiPeaks7d };
+  const otherPeakBundle = { peaks5h: otherPeaks5h, peaks7d: otherPeaks7d };
+
+  const geminiLimits = getEffectiveLimits(geminiEvents, settings, geminiPeakBundle, 'gemini');
+  const otherLimits = getEffectiveLimits(otherEvents, settings, otherPeakBundle, 'other');
+
+  const winMeta = {
+    fiveHourStartMs,
+    fiveHourEndMs,
+    weeklyStartMs,
+    weeklyEndMs,
+    weeklyMode,
+    weeklyNextResetAt,
+    todayDate,
+  };
+  const pools = {
+    gemini: computePoolSummary('gemini', geminiEvents, geminiLimits, settings, tzCtx, nowMs, winMeta, geminiPeakBundle),
+    other: computePoolSummary('other', otherEvents, otherLimits, settings, tzCtx, nowMs, winMeta, otherPeakBundle),
+  };
+
+  const poolEvents =
+    poolFilter === 'gemini' ? geminiEvents : poolFilter === 'other' ? otherEvents : allEvents;
+
+  // Available models from current pool scope
+  const modelSummaryMap = new Map();
+  let poolTotalQu = 0;
+  let poolTotalSteps = 0;
+  for (let i = 0; i < poolEvents.length; i += 1) {
+    const ev = poolEvents[i];
+    poolTotalQu += ev.qu;
+    poolTotalSteps += ev.steps;
+    let entry = modelSummaryMap.get(ev.model);
+    if (!entry) {
+      entry = {
+        id: ev.model,
+        label: formatModelLabel(ev.model),
+        family: ev.family,
+        pool: ev.pool || classifyQuotaPool(ev.model),
+        weight: ev.weight,
+        steps: 0,
+        qu: 0,
+      };
+      modelSummaryMap.set(ev.model, entry);
+    }
+    entry.steps += ev.steps;
+    entry.qu += ev.qu;
+  }
+  const modelListSorted = [...modelSummaryMap.values()]
+    .map((m) => ({ ...m, qu: round(m.qu, 3) }))
+    .sort((a, b) => b.qu - a.qu);
+
+  const allOptionLabel =
+    poolFilter === 'gemini' ? '全部 Gemini 模型' : poolFilter === 'other' ? '全部其他模型' : '全部模型';
+  const availableModels = [
+    {
+      id: 'all',
+      label: allOptionLabel,
+      family: 'all',
+      pool: poolFilter,
+      weight: 1,
+      steps: poolTotalSteps,
+      qu: round(poolTotalQu, 3),
+    },
+    ...modelListSorted,
+  ];
+
+  // Filtered events
+  const events =
+    modelFilter === 'all' ? poolEvents : poolEvents.filter((ev) => ev.model === modelFilter);
+
+  const isAllView = poolFilter === 'all' && modelFilter === 'all';
+  const activeLimitPool =
+    poolFilter === 'other' || (modelFilter !== 'all' && classifyQuotaPool(modelFilter) === 'other')
+      ? 'other'
+      : 'gemini';
+  const activeLimits = activeLimitPool === 'other' ? otherLimits : geminiLimits;
+  const fiveHourLimitQu = activeLimits.fiveHourLimitQu;
+  const weeklyLimitQu = activeLimits.weeklyLimitQu;
+
+  // Reuse precomputed sliding window peaks whenever possible
+  let peaks5h;
+  let peaks7d;
+  if (modelFilter === 'all' && poolFilter === 'gemini') {
+    peaks5h = geminiPeaks5h;
+    peaks7d = geminiPeaks7d;
+  } else if (modelFilter === 'all' && poolFilter === 'other') {
+    peaks5h = otherPeaks5h;
+    peaks7d = otherPeaks7d;
+  } else if (isAllView) {
+    if (otherEvents.length === 0) {
+      peaks5h = geminiPeaks5h;
+      peaks7d = geminiPeaks7d;
+    } else if (geminiEvents.length === 0) {
+      peaks5h = otherPeaks5h;
+      peaks7d = otherPeaks7d;
+    } else {
+      peaks5h = computeSlidingWindowPeaks(events, FIVE_HOUR_MS, null);
+      peaks7d = computeSlidingWindowPeaks(events, SEVEN_DAYS_MS, null);
+    }
+  } else {
+    peaks5h = computeSlidingWindowPeaks(events, FIVE_HOUR_MS, tzCtx);
+    peaks7d = computeSlidingWindowPeaks(events, SEVEN_DAYS_MS, null);
+  }
+
+  // 5-hour current window
+  const bucketCount = 30;
+  const bucketMs = FIVE_HOUR_MS / bucketCount; // 10 minutes
+  const buckets = Array.from({ length: bucketCount }, (_, idx) => {
+    const startMs = fiveHourStartMs + idx * bucketMs;
+    return {
+      startAt: new Date(startMs).toISOString(),
+      label: formatLocalHHMM(startMs, tz),
+      qu: 0,
+      geminiQu: 0,
+      otherQu: 0,
+      pct: 0,
+      steps: 0,
+    };
+  });
+
+  let fhQu = 0;
+  let fhSteps = 0;
+  let fhInput = 0;
+  let fhCache = 0;
+  let fhOutput = 0;
+  let fhEarliestTs = null;
+
   const dailySeriesMap = new Map();
   for (const d of dailySeriesDates) {
-    dailySeriesMap.set(d, { date: d, label: d.slice(5), qu: 0, pct: 0, steps: 0 });
+    dailySeriesMap.set(d, { date: d, label: d.slice(5), qu: 0, geminiQu: 0, otherQu: 0, pct: 0, steps: 0 });
   }
 
   let wkQu = 0;
@@ -806,6 +1127,7 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
 
   for (let i = 0; i < events.length; i += 1) {
     const ev = events[i];
+    const isOtherEv = (ev.pool || classifyQuotaPool(ev.model)) === 'other';
     totalSteps += ev.steps;
     totalInput += ev.inputTokens;
     totalCache += ev.cacheReadTokens;
@@ -826,6 +1148,8 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
       fhOutput += ev.outputTokens;
       const bIdx = Math.min(bucketCount - 1, Math.max(0, Math.floor((ev.tsMs - fiveHourStartMs) / bucketMs)));
       buckets[bIdx].qu += ev.qu;
+      if (isOtherEv) buckets[bIdx].otherQu += ev.qu;
+      else buckets[bIdx].geminiQu += ev.qu;
       buckets[bIdx].steps += ev.steps;
     }
 
@@ -852,6 +1176,8 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
         outputTokens: 0,
         totalTokens: 0,
         qu: 0,
+        geminiQu: 0,
+        otherQu: 0,
       };
       dayMap.set(lp.date, day);
     }
@@ -861,26 +1187,54 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
     day.outputTokens += ev.outputTokens;
     day.totalTokens += ev.totalTokens;
     day.qu += ev.qu;
+    if (isOtherEv) day.otherQu += ev.qu;
+    else day.geminiQu += ev.qu;
 
     const ds = dailySeriesMap.get(lp.date);
     if (ds) {
       ds.qu += ev.qu;
+      if (isOtherEv) ds.otherQu += ev.qu;
+      else ds.geminiQu += ev.qu;
       ds.steps += ev.steps;
     }
   }
 
   for (let i = 0; i < buckets.length; i += 1) {
-    buckets[i].qu = round(buckets[i].qu, 4);
-    buckets[i].pct = round((buckets[i].qu / fiveHourLimitQu) * 100, 2);
+    const b = buckets[i];
+    const bGemQu = b.geminiQu;
+    const bOthQu = b.otherQu;
+    b.qu = round(b.qu, 4);
+    b.geminiQu = round(bGemQu, 4);
+    b.otherQu = round(bOthQu, 4);
+    b.pct = isAllView
+      ? round(
+          Math.max(
+            (bGemQu / geminiLimits.fiveHourLimitQu) * 100,
+            (bOthQu / otherLimits.fiveHourLimitQu) * 100
+          ),
+          2
+        )
+      : round((b.qu / fiveHourLimitQu) * 100, 2);
   }
 
   const dailySeries = dailySeriesDates.map((d) => {
     const item = dailySeriesMap.get(d);
+    const pct = isAllView
+      ? round(
+          Math.max(
+            (item.geminiQu / geminiLimits.weeklyLimitQu) * 100,
+            (item.otherQu / otherLimits.weeklyLimitQu) * 100
+          ),
+          2
+        )
+      : round((item.qu / weeklyLimitQu) * 100, 2);
     return {
       date: item.date,
       label: item.label,
       qu: round(item.qu, 3),
-      pct: round((item.qu / weeklyLimitQu) * 100, 2),
+      geminiQu: round(item.geminiQu, 3),
+      otherQu: round(item.otherQu, 3),
+      pct,
       steps: item.steps,
     };
   });
@@ -908,6 +1262,39 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
   const activeDatesSorted = [...dayMap.keys()].sort();
   const rawDays = activeDatesSorted.map((dateStr) => {
     const d = dayMap.get(dateStr);
+    if (isAllView) {
+      const gemPeak5hPct =
+        ((geminiPeaks5h.peakByDate.get(dateStr) || 0) / geminiLimits.fiveHourLimitQu) * 100;
+      const othPeak5hPct =
+        ((otherPeaks5h.peakByDate.get(dateStr) || 0) / otherLimits.fiveHourLimitQu) * 100;
+      return {
+        date: d.date,
+        dow: d.dow,
+        steps: d.steps,
+        inputTokens: d.inputTokens,
+        cacheReadTokens: d.cacheReadTokens,
+        outputTokens: d.outputTokens,
+        totalTokens: d.totalTokens,
+        qu: round(d.qu, 3),
+        geminiQu: round(d.geminiQu, 3),
+        otherQu: round(d.otherQu, 3),
+        weeklyPct: round(
+          Math.max(
+            (d.geminiQu / geminiLimits.weeklyLimitQu) * 100,
+            (d.otherQu / otherLimits.weeklyLimitQu) * 100
+          ),
+          2
+        ),
+        fiveHourPct: round(
+          Math.max(
+            (d.geminiQu / geminiLimits.fiveHourLimitQu) * 100,
+            (d.otherQu / otherLimits.fiveHourLimitQu) * 100
+          ),
+          2
+        ),
+        peakFiveHourPct: round(Math.max(gemPeak5hPct, othPeak5hPct), 2),
+      };
+    }
     const peak5hQuForDay = peaks5h.peakByDate.get(dateStr) || 0;
     return {
       date: d.date,
@@ -972,7 +1359,7 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
   const totalTokens = totalInput + totalCache + totalOutput;
   const cacheDenom = totalInput + totalCache;
 
-  const models = buildModelBreakdown(events, totalQu, weeklyLimitQu);
+  const models = buildModelBreakdown(events, totalQu, geminiLimits.weeklyLimitQu, otherLimits.weeklyLimitQu);
   const metadata = parsedData.metadata || {};
 
   return {
@@ -990,8 +1377,10 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
     },
     settings: {
       planPreset: settings.planPreset,
-      fiveHourLimitQu,
-      weeklyLimitQu,
+      fiveHourLimitQu: geminiLimits.fiveHourLimitQu,
+      weeklyLimitQu: geminiLimits.weeklyLimitQu,
+      otherFiveHourLimitQu: otherLimits.fiveHourLimitQu,
+      otherWeeklyLimitQu: otherLimits.weeklyLimitQu,
       weeklyMode,
       weeklyResetDay: settings.weeklyResetDay,
       weeklyResetHour: settings.weeklyResetHour,
@@ -1000,8 +1389,28 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
       lastCalibratedAt: settings.lastCalibratedAt || null,
       calibratedFiveHour: Boolean(settings.calibratedFiveHour),
       calibratedWeekly: Boolean(settings.calibratedWeekly),
+      calibratedOtherFiveHour: Boolean(settings.calibratedOtherFiveHour),
+      calibratedOtherWeekly: Boolean(settings.calibratedOtherWeekly),
+      lastCalibratedOtherAt: settings.lastCalibratedOtherAt || null,
+      pools: {
+        gemini: {
+          fiveHourLimitQu: geminiLimits.fiveHourLimitQu,
+          weeklyLimitQu: geminiLimits.weeklyLimitQu,
+          calibratedFiveHour: Boolean(settings.calibratedFiveHour),
+          calibratedWeekly: Boolean(settings.calibratedWeekly),
+          lastCalibratedAt: settings.lastCalibratedAt || null,
+        },
+        other: {
+          fiveHourLimitQu: otherLimits.fiveHourLimitQu,
+          weeklyLimitQu: otherLimits.weeklyLimitQu,
+          calibratedFiveHour: Boolean(settings.calibratedOtherFiveHour),
+          calibratedWeekly: Boolean(settings.calibratedOtherWeekly),
+          lastCalibratedAt: settings.lastCalibratedOtherAt || null,
+        },
+      },
     },
-    filter: { model: modelFilter },
+    filter: { pool: poolFilter, model: modelFilter },
+    pools,
     availableModels,
     fiveHour: {
       usedQu: round(fhQu, 3),
@@ -1063,10 +1472,29 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
     },
     models,
     topConversations: {
-      last7d: buildConversationList(last7dEvents, metadata, fiveHourLimitQu, weeklyLimitQu, tzCtx, 15),
-      allTime: buildConversationList(events, metadata, fiveHourLimitQu, weeklyLimitQu, tzCtx, 15),
+      last7d: buildConversationList(last7dEvents, metadata, geminiLimits, otherLimits, tzCtx, 15),
+      allTime: buildConversationList(events, metadata, geminiLimits, otherLimits, tzCtx, 15),
     },
   };
+}
+
+function computeSliceDayPeak5h(slice, dayStartMs, dayEndMs) {
+  let peak5hQu = 0;
+  let left = 0;
+  let sum = 0;
+  for (let right = 0; right < slice.length; right += 1) {
+    const ev = slice[right];
+    sum += ev.qu;
+    while (left <= right && ev.tsMs - slice[left].tsMs > FIVE_HOUR_MS) {
+      sum -= slice[left].qu;
+      left += 1;
+    }
+    if (sum < 0) sum = 0;
+    if (ev.tsMs >= dayStartMs && ev.tsMs < dayEndMs && sum > peak5hQu) {
+      peak5hQu = sum;
+    }
+  }
+  return peak5hQu;
 }
 
 export function buildDayDetail(parsedData, settings, options = {}) {
@@ -1076,14 +1504,25 @@ export function buildDayDetail(parsedData, settings, options = {}) {
       ? settings.timezone
       : 'UTC';
   const tzCtx = getTzContext(tz);
-  const modelFilter = options.model && options.model !== 'all' ? String(options.model) : 'all';
+  const poolFilter = options.pool === 'gemini' || options.pool === 'other' ? options.pool : 'all';
+  let modelFilter = options.model && options.model !== 'all' ? String(options.model) : 'all';
+  if (modelFilter !== 'all' && poolFilter !== 'all' && classifyQuotaPool(modelFilter) !== poolFilter) {
+    modelFilter = 'all';
+  }
   const dateStr = String(options.date || '').trim();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
     throw new Error(`Invalid date format: "${dateStr}". Expected YYYY-MM-DD.`);
   }
 
   const allEvents = getFlattenedEvents(parsedData, settings);
-  const { fiveHourLimitQu, weeklyLimitQu } = getEffectiveLimits(allEvents, settings);
+  const isAllView = poolFilter === 'all' && modelFilter === 'all';
+  const geminiLimits = poolFilter !== 'other' ? getEffectiveLimits(allEvents, settings, null, 'gemini') : null;
+  const otherLimits = poolFilter !== 'gemini' ? getEffectiveLimits(allEvents, settings, null, 'other') : null;
+  const activeLimitPool =
+    poolFilter === 'other' || (modelFilter !== 'all' && classifyQuotaPool(modelFilter) === 'other')
+      ? 'other'
+      : 'gemini';
+  const { fiveHourLimitQu, weeklyLimitQu } = activeLimitPool === 'other' ? otherLimits : geminiLimits;
 
   const [y, m, d] = dateStr.split('-').map(Number);
   const nextDateStr = shiftDateString(dateStr, 1);
@@ -1099,6 +1538,8 @@ export function buildDayDetail(parsedData, settings, options = {}) {
     hour,
     label: `${String(hour).padStart(2, '0')}:00`,
     qu: 0,
+    geminiQu: 0,
+    otherQu: 0,
     fiveHourPct: 0,
     weeklyPct: 0,
     steps: 0,
@@ -1108,34 +1549,53 @@ export function buildDayDetail(parsedData, settings, options = {}) {
   const windowSlice = [];
   for (let i = winStartIdx; i < dayEndIdx; i += 1) {
     const ev = allEvents[i];
+    const evPool = ev.pool || classifyQuotaPool(ev.model);
+    if (poolFilter !== 'all' && evPool !== poolFilter) continue;
     if (modelFilter === 'all' || ev.model === modelFilter) {
       windowSlice.push(ev);
     }
   }
 
-  // Sliding 5h peak solely across [dayStartMs - 5h, dayEndMs)
-  let peak5hQuForDay = 0;
-  let left = 0;
-  let sum = 0;
+  let peakFiveHourPct;
+  if (isAllView) {
+    const gemSlice = [];
+    const othSlice = [];
+    for (let i = 0; i < windowSlice.length; i += 1) {
+      const ev = windowSlice[i];
+      if ((ev.pool || classifyQuotaPool(ev.model)) === 'other') othSlice.push(ev);
+      else gemSlice.push(ev);
+    }
+    const gemPeak5hQu = computeSliceDayPeak5h(gemSlice, dayStartMs, dayEndMs);
+    const othPeak5hQu = computeSliceDayPeak5h(othSlice, dayStartMs, dayEndMs);
+    peakFiveHourPct = round(
+      Math.max(
+        (gemPeak5hQu / geminiLimits.fiveHourLimitQu) * 100,
+        (othPeak5hQu / otherLimits.fiveHourLimitQu) * 100
+      ),
+      2
+    );
+  } else {
+    const peak5hQuForDay = computeSliceDayPeak5h(windowSlice, dayStartMs, dayEndMs);
+    peakFiveHourPct = round((peak5hQuForDay / fiveHourLimitQu) * 100, 2);
+  }
+
   const dayEvents = [];
   let qu = 0;
+  let gemQu = 0;
+  let othQu = 0;
   let steps = 0;
   let inputTokens = 0;
   let cacheReadTokens = 0;
   let outputTokens = 0;
 
-  for (let right = 0; right < windowSlice.length; right += 1) {
-    const ev = windowSlice[right];
-    sum += ev.qu;
-    while (left <= right && ev.tsMs - windowSlice[left].tsMs > FIVE_HOUR_MS) {
-      sum -= windowSlice[left].qu;
-      left += 1;
-    }
-    if (sum < 0) sum = 0;
+  for (let i = 0; i < windowSlice.length; i += 1) {
+    const ev = windowSlice[i];
     if (ev.tsMs >= dayStartMs && ev.tsMs < dayEndMs) {
-      if (sum > peak5hQuForDay) peak5hQuForDay = sum;
+      const isOtherEv = (ev.pool || classifyQuotaPool(ev.model)) === 'other';
       dayEvents.push(ev);
       qu += ev.qu;
+      if (isOtherEv) othQu += ev.qu;
+      else gemQu += ev.qu;
       steps += ev.steps;
       inputTokens += ev.inputTokens;
       cacheReadTokens += ev.cacheReadTokens;
@@ -1143,6 +1603,8 @@ export function buildDayDetail(parsedData, settings, options = {}) {
       const lp = getLocalPartsCtx(ev.tsMs, tzCtx);
       const h = hours[lp.hour];
       h.qu += ev.qu;
+      if (isOtherEv) h.otherQu += ev.qu;
+      else h.geminiQu += ev.qu;
       h.steps += ev.steps;
       h.totalTokens += ev.totalTokens;
     }
@@ -1150,36 +1612,85 @@ export function buildDayDetail(parsedData, settings, options = {}) {
 
   for (let i = 0; i < 24; i += 1) {
     const h = hours[i];
+    const hGemQu = h.geminiQu;
+    const hOthQu = h.otherQu;
     h.qu = round(h.qu, 3);
-    h.fiveHourPct = round((h.qu / fiveHourLimitQu) * 100, 2);
-    h.weeklyPct = round((h.qu / weeklyLimitQu) * 100, 2);
+    h.geminiQu = round(hGemQu, 3);
+    h.otherQu = round(hOthQu, 3);
+    if (isAllView) {
+      h.fiveHourPct = round(
+        Math.max(
+          (hGemQu / geminiLimits.fiveHourLimitQu) * 100,
+          (hOthQu / otherLimits.fiveHourLimitQu) * 100
+        ),
+        2
+      );
+      h.weeklyPct = round(
+        Math.max(
+          (hGemQu / geminiLimits.weeklyLimitQu) * 100,
+          (hOthQu / otherLimits.weeklyLimitQu) * 100
+        ),
+        2
+      );
+    } else {
+      h.fiveHourPct = round((h.qu / fiveHourLimitQu) * 100, 2);
+      h.weeklyPct = round((h.qu / weeklyLimitQu) * 100, 2);
+    }
   }
 
   const dow = getDateDow(dateStr);
   const weekday = WEEKDAY_LABELS_ZH[dow] || '';
 
+  const totalsObj = {
+    qu: round(qu, 3),
+    weeklyPct: isAllView
+      ? round(
+          Math.max(
+            (gemQu / geminiLimits.weeklyLimitQu) * 100,
+            (othQu / otherLimits.weeklyLimitQu) * 100
+          ),
+          2
+        )
+      : round((qu / weeklyLimitQu) * 100, 2),
+    fiveHourPct: isAllView
+      ? round(
+          Math.max(
+            (gemQu / geminiLimits.fiveHourLimitQu) * 100,
+            (othQu / otherLimits.fiveHourLimitQu) * 100
+          ),
+          2
+        )
+      : round((qu / fiveHourLimitQu) * 100, 2),
+    peakFiveHourPct,
+    steps,
+    inputTokens,
+    cacheReadTokens,
+    outputTokens,
+    totalTokens: inputTokens + cacheReadTokens + outputTokens,
+  };
+  if (isAllView) {
+    totalsObj.geminiQu = round(gemQu, 3);
+    totalsObj.otherQu = round(othQu, 3);
+    totalsObj.geminiWeeklyPct = round((gemQu / geminiLimits.weeklyLimitQu) * 100, 2);
+    totalsObj.otherWeeklyPct = round((othQu / otherLimits.weeklyLimitQu) * 100, 2);
+  }
+
+  const gemLimForBreakdown = geminiLimits || otherLimits;
+  const othLimForBreakdown = otherLimits || geminiLimits;
+
   return {
     date: dateStr,
     weekday,
+    pool: poolFilter,
     model: modelFilter,
-    totals: {
-      qu: round(qu, 3),
-      weeklyPct: round((qu / weeklyLimitQu) * 100, 2),
-      fiveHourPct: round((qu / fiveHourLimitQu) * 100, 2),
-      peakFiveHourPct: round((peak5hQuForDay / fiveHourLimitQu) * 100, 2),
-      steps,
-      inputTokens,
-      cacheReadTokens,
-      outputTokens,
-      totalTokens: inputTokens + cacheReadTokens + outputTokens,
-    },
+    totals: totalsObj,
     hours,
-    models: buildModelBreakdown(dayEvents, qu, weeklyLimitQu),
+    models: buildModelBreakdown(dayEvents, qu, gemLimForBreakdown.weeklyLimitQu, othLimForBreakdown.weeklyLimitQu),
     conversations: buildConversationList(
       dayEvents,
       parsedData.metadata || {},
-      fiveHourLimitQu,
-      weeklyLimitQu,
+      gemLimForBreakdown,
+      othLimForBreakdown,
       tzCtx,
       15
     ),
@@ -1192,7 +1703,8 @@ export function applyCalibration(
   currentFiveHourUsedQu,
   currentWeeklyUsedQu,
   peak5hQu,
-  peak7dQu
+  peak7dQu,
+  otherMetrics = null
 ) {
   const next = {
     ...currentSettings,
@@ -1201,6 +1713,88 @@ export function applyCalibration(
   const warnings = [];
   const changes = [];
   const nowIso = new Date().toISOString();
+  const targetPool = input.pool === 'other' ? 'other' : 'gemini';
+
+  const applyManualLimit = (poolId, windowKind, rawVal) => {
+    const val = Number(rawVal);
+    const poolLabel = poolId === 'other' ? '其他模型池' : 'Gemini 池';
+    const winLabel = windowKind === '5h' ? '5 小时上限' : '周额度上限';
+    if (!Number.isFinite(val) || val <= 0) {
+      warnings.push(`${poolLabel}${winLabel}必须为大于 0 的数字，已忽略。`);
+      return;
+    }
+    const rounded = round(val, 2);
+    if (poolId === 'other') {
+      if (windowKind === '5h') {
+        next.otherFiveHourLimitQu = rounded;
+        next.calibratedOtherFiveHour = true;
+      } else {
+        next.otherWeeklyLimitQu = rounded;
+        next.calibratedOtherWeekly = true;
+      }
+      next.lastCalibratedOtherAt = nowIso;
+    } else {
+      if (windowKind === '5h') {
+        next.fiveHourLimitQu = rounded;
+        next.calibratedFiveHour = true;
+      } else {
+        next.weeklyLimitQu = rounded;
+        next.calibratedWeekly = true;
+      }
+      next.lastCalibratedAt = nowIso;
+    }
+    next.planPreset = 'custom';
+    changes.push(`${poolLabel}${winLabel}已手动设为 ${rounded} QU`);
+  };
+
+  const applyObservedRemaining = (poolId, windowKind, rawRem, usedQu) => {
+    const rem = Number(rawRem);
+    const poolLabel = poolId === 'other' ? '其他模型池' : 'Gemini 池';
+    const winLabel = windowKind === '5h' ? '5 小时' : '周额度';
+    if (!Number.isFinite(rem) || rem < 0 || rem > 100) {
+      warnings.push(`${poolLabel} ${winLabel}剩余百分比必须在 0 到 100 之间，已忽略。`);
+      return;
+    }
+    const usedPct = 100 - rem;
+    const currentLimit =
+      poolId === 'other'
+        ? windowKind === '5h'
+          ? next.otherFiveHourLimitQu
+          : next.otherWeeklyLimitQu
+        : windowKind === '5h'
+          ? next.fiveHourLimitQu
+          : next.weeklyLimitQu;
+    if (usedQu >= 0.05 && usedPct >= 0.5) {
+      const nextLimit = round(usedQu / (usedPct / 100), 2);
+      if (poolId === 'other') {
+        if (windowKind === '5h') {
+          next.otherFiveHourLimitQu = nextLimit;
+          next.calibratedOtherFiveHour = true;
+        } else {
+          next.otherWeeklyLimitQu = nextLimit;
+          next.calibratedOtherWeekly = true;
+        }
+        next.lastCalibratedOtherAt = nowIso;
+      } else {
+        if (windowKind === '5h') {
+          next.fiveHourLimitQu = nextLimit;
+          next.calibratedFiveHour = true;
+        } else {
+          next.weeklyLimitQu = nextLimit;
+          next.calibratedWeekly = true;
+        }
+        next.lastCalibratedAt = nowIso;
+      }
+      next.planPreset = 'custom';
+      changes.push(
+        `${poolLabel}${winLabel}上限已校准为 ${nextLimit} QU（依据当前 ${round(usedQu, 3)} QU ≈ 已用 ${round(usedPct, 2)}%）`
+      );
+    } else {
+      warnings.push(
+        `${poolLabel}当前 ${winLabel}窗口消耗过低（${round(usedQu, 3)} QU，目标已用 ${round(usedPct, 2)}%），无法可靠反推上限，已保留原值 ${currentLimit} QU。`
+      );
+    }
+  };
 
   if (input.timezone !== undefined) {
     if (isValidTimezone(input.timezone)) {
@@ -1251,15 +1845,25 @@ export function applyCalibration(
       if (PLAN_PRESETS[rawPreset]) {
         next.fiveHourLimitQu = PLAN_PRESETS[rawPreset].fiveHourLimitQu;
         next.weeklyLimitQu = PLAN_PRESETS[rawPreset].weeklyLimitQu;
+        next.otherFiveHourLimitQu = OTHER_PLAN_PRESETS[rawPreset].fiveHourLimitQu;
+        next.otherWeeklyLimitQu = OTHER_PLAN_PRESETS[rawPreset].weeklyLimitQu;
         next.calibratedFiveHour = false;
         next.calibratedWeekly = false;
-        changes.push(`套餐预设已切换为 ${rawPreset}`);
+        next.calibratedOtherFiveHour = false;
+        next.calibratedOtherWeekly = false;
+        changes.push(`套餐预设已切换为 ${rawPreset}（Gemini ${next.fiveHourLimitQu}/${next.weeklyLimitQu} QU · 其他 ${next.otherFiveHourLimitQu}/${next.otherWeeklyLimitQu} QU）`);
       } else if (rawPreset === 'auto') {
         next.fiveHourLimitQu = Math.max(5, Math.round((Number(peak5hQu) || 0) * 1.15));
         next.weeklyLimitQu = Math.max(20, Math.round((Number(peak7dQu) || 0) * 1.15));
+        next.otherFiveHourLimitQu = Math.max(2, Math.round((Number(otherMetrics?.peak5hQu) || 0) * 1.15));
+        next.otherWeeklyLimitQu = Math.max(8, Math.round((Number(otherMetrics?.peak7dQu) || 0) * 1.15));
         next.calibratedFiveHour = false;
         next.calibratedWeekly = false;
-        changes.push(`已切换为自动估算预设 (${next.fiveHourLimitQu} / ${next.weeklyLimitQu} QU)`);
+        next.calibratedOtherFiveHour = false;
+        next.calibratedOtherWeekly = false;
+        changes.push(
+          `已切换为自动估算预设（Gemini ${next.fiveHourLimitQu}/${next.weeklyLimitQu} QU · 其他 ${next.otherFiveHourLimitQu}/${next.otherWeeklyLimitQu} QU）`
+        );
       } else {
         changes.push('套餐预设已切换为 custom');
       }
@@ -1267,73 +1871,31 @@ export function applyCalibration(
   }
 
   if (input.fiveHourLimitQu !== undefined) {
-    const val = Number(input.fiveHourLimitQu);
-    if (Number.isFinite(val) && val > 0) {
-      next.fiveHourLimitQu = round(val, 2);
-      next.planPreset = 'custom';
-      next.calibratedFiveHour = true;
-      next.lastCalibratedAt = nowIso;
-      changes.push(`5 小时上限已手动设为 ${next.fiveHourLimitQu} QU`);
-    } else {
-      warnings.push('5 小时上限必须为大于 0 的数字，已忽略。');
-    }
+    applyManualLimit(targetPool, '5h', input.fiveHourLimitQu);
   }
-
   if (input.weeklyLimitQu !== undefined) {
-    const val = Number(input.weeklyLimitQu);
-    if (Number.isFinite(val) && val > 0) {
-      next.weeklyLimitQu = round(val, 2);
-      next.planPreset = 'custom';
-      next.calibratedWeekly = true;
-      next.lastCalibratedAt = nowIso;
-      changes.push(`周额度上限已手动设为 ${next.weeklyLimitQu} QU`);
-    } else {
-      warnings.push('周额度上限必须为大于 0 的数字，已忽略。');
-    }
+    applyManualLimit(targetPool, 'wk', input.weeklyLimitQu);
+  }
+  if (input.otherFiveHourLimitQu !== undefined) {
+    applyManualLimit('other', '5h', input.otherFiveHourLimitQu);
+  }
+  if (input.otherWeeklyLimitQu !== undefined) {
+    applyManualLimit('other', 'wk', input.otherWeeklyLimitQu);
   }
 
+  const targetFhUsed = targetPool === 'other' ? (otherMetrics ? otherMetrics.fiveHourUsedQu : 0) : currentFiveHourUsedQu;
+  const targetWkUsed = targetPool === 'other' ? (otherMetrics ? otherMetrics.weeklyUsedQu : 0) : currentWeeklyUsedQu;
   if (input.observedFiveHourRemainingPct !== undefined) {
-    const rem = Number(input.observedFiveHourRemainingPct);
-    if (!Number.isFinite(rem) || rem < 0 || rem > 100) {
-      warnings.push('observedFiveHourRemainingPct 必须在 0 到 100 之间，已忽略。');
-    } else {
-      const usedPct = 100 - rem;
-      if (currentFiveHourUsedQu >= 0.05 && usedPct >= 0.5) {
-        next.fiveHourLimitQu = round(currentFiveHourUsedQu / (usedPct / 100), 2);
-        next.calibratedFiveHour = true;
-        next.lastCalibratedAt = nowIso;
-        next.planPreset = 'custom';
-        changes.push(
-          `5 小时上限已校准为 ${next.fiveHourLimitQu} QU（依据当前 ${round(currentFiveHourUsedQu, 3)} QU ≈ 已用 ${round(usedPct, 2)}%）`
-        );
-      } else {
-        warnings.push(
-          `当前 5 小时窗口消耗过低（${round(currentFiveHourUsedQu, 3)} QU，目标已用 ${round(usedPct, 2)}%），无法可靠反推上限，已保留原值 ${next.fiveHourLimitQu} QU。`
-        );
-      }
-    }
+    applyObservedRemaining(targetPool, '5h', input.observedFiveHourRemainingPct, targetFhUsed);
   }
-
   if (input.observedWeeklyRemainingPct !== undefined) {
-    const rem = Number(input.observedWeeklyRemainingPct);
-    if (!Number.isFinite(rem) || rem < 0 || rem > 100) {
-      warnings.push('observedWeeklyRemainingPct 必须在 0 到 100 之间，已忽略。');
-    } else {
-      const usedPct = 100 - rem;
-      if (currentWeeklyUsedQu >= 0.05 && usedPct >= 0.5) {
-        next.weeklyLimitQu = round(currentWeeklyUsedQu / (usedPct / 100), 2);
-        next.calibratedWeekly = true;
-        next.lastCalibratedAt = nowIso;
-        next.planPreset = 'custom';
-        changes.push(
-          `周额度上限已校准为 ${next.weeklyLimitQu} QU（依据当前 ${round(currentWeeklyUsedQu, 3)} QU ≈ 已用 ${round(usedPct, 2)}%）`
-        );
-      } else {
-        warnings.push(
-          `当前周窗口消耗过低（${round(currentWeeklyUsedQu, 3)} QU，目标已用 ${round(usedPct, 2)}%），无法可靠反推上限，已保留原值 ${next.weeklyLimitQu} QU。`
-        );
-      }
-    }
+    applyObservedRemaining(targetPool, 'wk', input.observedWeeklyRemainingPct, targetWkUsed);
+  }
+  if (input.observedOtherFiveHourRemainingPct !== undefined) {
+    applyObservedRemaining('other', '5h', input.observedOtherFiveHourRemainingPct, otherMetrics?.fiveHourUsedQu ?? 0);
+  }
+  if (input.observedOtherWeeklyRemainingPct !== undefined) {
+    applyObservedRemaining('other', 'wk', input.observedOtherWeeklyRemainingPct, otherMetrics?.weeklyUsedQu ?? 0);
   }
 
   const message =

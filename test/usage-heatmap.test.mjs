@@ -14,11 +14,13 @@ import {
   scanUsageDataAsync,
 } from '../server/parser.mjs';
 import {
+  OTHER_PLAN_PRESETS,
   PLAN_PRESETS,
   applyCalibration,
   buildDashboardPayload,
   buildDayDetail,
   classifyModelFamily,
+  classifyQuotaPool,
   computeCalibrationMetrics,
   formatModelLabel,
   getLocalParts,
@@ -203,6 +205,9 @@ test('built UI bundle is self-contained and syntactically valid', () => {
   assert.ok(bytes > 10_000 && bytes < 10 * 1024 * 1024, `unexpected HTML size: ${bytes}`);
   assert.ok(html.includes('ultra20x'));
   assert.ok(html.includes('Google AI Ultra (20x)'));
+  assert.ok(html.includes('pool-bar'));
+  assert.ok(html.includes('其他模型池'));
+  assert.ok(html.includes('cfg-cal-pool'));
   assert.ok(!/<script\s[^>]*src=/i.test(html), 'external script src found');
   assert.ok(!/<link\s[^>]*rel=["']stylesheet["']/i.test(html), 'external stylesheet found');
   assert.ok(!/\b(localStorage|sessionStorage|indexedDB)\b/.test(html), 'forbidden browser storage usage found');
@@ -820,6 +825,264 @@ test('review regressions: EOF safety, 640B boundary, CRLF chunk split, bare v2 m
       const loaded = loadCacheStore(dataDir);
       assert.equal(loaded.files[`${path.resolve(agDir)}::conv-1`].c, false);
     }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('dual quota pool separation isolates Gemini and other (Claude/GPT) limits, metrics, and calibration', async () => {
+  // 1. Pool classification
+  assert.equal(classifyQuotaPool('gemini-4-neon-xhigh'), 'gemini');
+  assert.equal(classifyQuotaPool('gemini-4-carbon-high'), 'gemini');
+  assert.equal(classifyQuotaPool('gemini-helium-high'), 'gemini');
+  assert.equal(classifyQuotaPool('gemini-pro-orchestrator'), 'gemini');
+  assert.equal(classifyQuotaPool('checkpoint'), 'gemini');
+  assert.equal(classifyQuotaPool('legacy'), 'gemini');
+
+  assert.equal(classifyQuotaPool('claude-sonnet-5-5-high'), 'other');
+  assert.equal(classifyQuotaPool('claude-opus-5-5-high'), 'other');
+  assert.equal(classifyQuotaPool('claude-haiku-4-5'), 'other');
+  assert.equal(classifyQuotaPool('gpt-5-codex'), 'other');
+  assert.equal(classifyQuotaPool('o3-mini-2025-01-31'), 'other');
+  assert.equal(classifyQuotaPool('deepseek-r1'), 'other');
+
+  assert.deepEqual(OTHER_PLAN_PRESETS.free, { fiveHourLimitQu: 2, weeklyLimitQu: 8 });
+  assert.deepEqual(OTHER_PLAN_PRESETS.pro, { fiveHourLimitQu: 10, weeklyLimitQu: 40 });
+  assert.deepEqual(OTHER_PLAN_PRESETS.ultra5x, { fiveHourLimitQu: 50, weeklyLimitQu: 200 });
+  assert.deepEqual(OTHER_PLAN_PRESETS.ultra20x, { fiveHourLimitQu: 200, weeklyLimitQu: 800 });
+
+  // 2. Mixed Gemini + Claude fixture
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uh-test-pools-'));
+  try {
+    const { agDir, dataDir, logPath } = writeSyntheticFixture(tmp);
+    const mixed = [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-20T10:00:00Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 5_000_000,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+      },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-20T10:30:00Z',
+        model: 'claude-sonnet-5-5-high',
+        input_tokens: 2_000_000,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+      },
+      {
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-15T10:00:00Z',
+        model: 'claude-opus-5-5-high',
+        input_tokens: 1_000_000,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+      },
+    ];
+    fs.writeFileSync(logPath, `${mixed.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+    const parsed = scanUsageData(dataDir, { antigravityDir: agDir });
+    const settings = normalizeSettings({ timezone: 'Asia/Shanghai' });
+    const nowMs = Date.parse('2026-12-20T12:00:00Z');
+
+    const allDash = buildDashboardPayload(parsed, settings, { nowMs, pool: 'all' });
+    // Gemini: 5 QU; Other: 1.3 QU (5h/wk) + 1 QU (Dec 15) = 2.3 QU total
+    assert.equal(allDash.pools.gemini.fiveHour.usedQu, 5);
+    assert.equal(allDash.pools.gemini.fiveHour.limitQu, 25);
+    assert.equal(allDash.pools.gemini.fiveHour.usedPct, 20);
+    assert.equal(allDash.pools.gemini.weekly.usedPct, 5);
+
+    assert.equal(allDash.pools.other.fiveHour.usedQu, 1.3);
+    assert.equal(allDash.pools.other.fiveHour.limitQu, 10);
+    assert.equal(allDash.pools.other.fiveHour.usedPct, 13);
+    assert.equal(allDash.pools.other.weekly.usedQu, 2.3);
+    assert.equal(allDash.pools.other.weekly.limitQu, 40);
+    assert.equal(allDash.pools.other.weekly.usedPct, 5.75);
+
+    const gemOnly = buildDashboardPayload(parsed, settings, { nowMs, pool: 'gemini' });
+    assert.equal(gemOnly.totals.steps, 1);
+    assert.equal(gemOnly.models[0].pool, 'gemini');
+
+    const othOnly = buildDashboardPayload(parsed, settings, { nowMs, pool: 'other' });
+    assert.equal(othOnly.totals.steps, 2);
+    assert.equal(othOnly.fiveHour.limitQu, 10);
+    assert.equal(othOnly.weekly.limitQu, 40);
+    assert.equal(othOnly.models.every((m) => m.pool === 'other'), true);
+
+    // Single Claude model under pool='all' must use OTHER pool limits
+    const claudeFiltered = buildDashboardPayload(parsed, settings, {
+      nowMs,
+      pool: 'all',
+      model: 'claude-sonnet-5-5-high',
+    });
+    assert.equal(claudeFiltered.fiveHour.limitQu, 10);
+    assert.equal(claudeFiltered.weekly.limitQu, 40);
+
+    // Model breakdown uses per-pool weekly limits even in all view
+    const neonRow = allDash.models.find((m) => m.id === 'gemini-4-neon-xhigh');
+    const sonnetRow = allDash.models.find((m) => m.id === 'claude-sonnet-5-5-high');
+    assert.equal(neonRow.pool, 'gemini');
+    assert.equal(neonRow.weeklyPct, 5);
+    assert.equal(sonnetRow.pool, 'other');
+    assert.equal(sonnetRow.weeklyPct, 3.25);
+
+    // Day detail respects pool filter and matches heatmap peak
+    const dec15Other = buildDayDetail(parsed, settings, { date: '2026-12-15', pool: 'other', timezone: 'Asia/Shanghai' });
+    assert.equal(dec15Other.totals.steps, 1);
+    assert.equal(dec15Other.totals.fiveHourPct, 10);
+    const dec15Gem = buildDayDetail(parsed, settings, { date: '2026-12-15', pool: 'gemini', timezone: 'Asia/Shanghai' });
+    assert.equal(dec15Gem.totals.steps, 0);
+
+    // pool='all' heatmap & day detail use per-pool limits (max%), not combined QU / Gemini limits
+    const hmDec15All = allDash.heatmap.days.find((d) => d.date === '2026-12-15');
+    assert.equal(hmDec15All.weeklyPct, 2.5);
+    assert.equal(hmDec15All.fiveHourPct, 10);
+    assert.equal(hmDec15All.peakFiveHourPct, 10);
+    const dec15AllDetail = buildDayDetail(parsed, settings, { date: '2026-12-15', pool: 'all', timezone: 'Asia/Shanghai' });
+    assert.equal(dec15AllDetail.totals.weeklyPct, 2.5);
+    assert.equal(dec15AllDetail.totals.fiveHourPct, 10);
+    assert.equal(dec15AllDetail.totals.peakFiveHourPct, hmDec15All.peakFiveHourPct);
+
+    const hmDec20All = allDash.heatmap.days.find((d) => d.date === '2026-12-20');
+    assert.equal(hmDec20All.geminiQu, 5);
+    assert.equal(hmDec20All.otherQu, 1.3);
+    assert.equal(hmDec20All.fiveHourPct, 20);
+    assert.equal(hmDec20All.weeklyPct, 5);
+    const dec20AllDetail = buildDayDetail(parsed, settings, { date: '2026-12-20', pool: 'all', timezone: 'Asia/Shanghai' });
+    assert.equal(dec20AllDetail.totals.peakFiveHourPct, hmDec20All.peakFiveHourPct);
+    assert.equal(dec20AllDetail.totals.geminiWeeklyPct, 5);
+    assert.equal(dec20AllDetail.totals.otherWeeklyPct, 3.25);
+
+    // Conversation pool tagging: mixed conversation vs Claude-only conversation
+    const mixedConvo = allDash.topConversations.allTime.find((c) => c.id === 'conv-1');
+    assert.equal(mixedConvo.pool, 'mixed');
+    const claudeDir = path.join(agDir, 'brain', 'conv-claude-only', '.system_generated', 'logs');
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(claudeDir, 'transcript.jsonl'),
+      `${JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-19T10:00:00Z',
+        model: 'claude-sonnet-5-5-high',
+        input_tokens: 1_000_000,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+      })}\n`,
+      'utf8'
+    );
+    const parsedWithClaudeConvo = scanUsageData(dataDir, { antigravityDir: agDir });
+    const allWithClaude = buildDashboardPayload(parsedWithClaudeConvo, settings, { nowMs, pool: 'all' });
+    const claudeOnlyConvo = allWithClaude.topConversations.allTime.find((c) => c.id === 'conv-claude-only');
+    assert.equal(claudeOnlyConvo.pool, 'other');
+    assert.equal(claudeOnlyConvo.weeklyPct, 1.63);
+    assert.equal(claudeOnlyConvo.fiveHourPct, 6.5);
+
+    // Independent calibration of 'other' pool does NOT overwrite Gemini limits
+    const metrics = computeCalibrationMetrics(parsed, settings, nowMs, false, 'other');
+    assert.equal(metrics.byPool.gemini.fiveHourUsedQu, 5);
+    assert.equal(metrics.byPool.other.fiveHourUsedQu, 1.3);
+    const calOtherNull = applyCalibration(
+      settings,
+      { pool: 'other', observedFiveHourRemainingPct: 50 },
+      5,
+      20,
+      5,
+      20,
+      null
+    );
+    assert.equal(calOtherNull.warnings.length, 1);
+    assert.equal(calOtherNull.settings.otherFiveHourLimitQu, 10);
+    const calOther = applyCalibration(
+      settings,
+      { pool: 'other', observedFiveHourRemainingPct: 74, observedWeeklyRemainingPct: 54 },
+      metrics.byPool.gemini.fiveHourUsedQu,
+      metrics.byPool.gemini.weeklyUsedQu,
+      metrics.byPool.gemini.peak5hQu,
+      metrics.byPool.gemini.peak7dQu,
+      metrics.byPool.other
+    );
+    assert.equal(calOther.settings.fiveHourLimitQu, 25);
+    assert.equal(calOther.settings.weeklyLimitQu, 100);
+    assert.equal(calOther.settings.otherFiveHourLimitQu, 5);
+    assert.equal(calOther.settings.otherWeeklyLimitQu, 5);
+    assert.equal(calOther.settings.calibratedFiveHour, false);
+    assert.equal(calOther.settings.calibratedOtherFiveHour, true);
+    assert.equal(calOther.settings.calibratedOtherWeekly, true);
+
+    // Changing plan preset updates BOTH pools
+    const ultra20 = applyCalibration(calOther.settings, { planPreset: 'ultra20x' }, 5, 5, 5, 5, metrics.byPool.other);
+    assert.equal(ultra20.settings.fiveHourLimitQu, 500);
+    assert.equal(ultra20.settings.weeklyLimitQu, 2000);
+    assert.equal(ultra20.settings.otherFiveHourLimitQu, 200);
+    assert.equal(ultra20.settings.otherWeeklyLimitQu, 800);
+
+    // MCP stdio check for pool='other', pool='all' summary text, and calibrate_quota pool='other'
+    const child = spawn(
+      process.execPath,
+      [path.join(ROOT, 'server', 'server.mjs'), `--data-dir=${dataDir}`],
+      {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, ANTIGRAVITY_DATA_DIR: agDir },
+      }
+    );
+    let stdout = '';
+    child.stdout.on('data', (c) => { stdout += c.toString('utf8'); });
+    const send = (m) => child.stdin.write(`${JSON.stringify(m)}\n`);
+    send({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'pool-test', version: '1.0.0' } },
+    });
+    send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'open_usage_heatmap', arguments: { pool: 'other' } } });
+    send({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'calibrate_quota', arguments: { pool: 'other', otherFiveHourLimitQu: 30, otherWeeklyLimitQu: 120 } },
+    });
+    send({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'open_usage_heatmap', arguments: {} } });
+
+    const byId = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('pool MCP test timeout')), 10_000);
+      const poll = () => {
+        const m = new Map();
+        const outLines = stdout.split(/\r?\n/);
+        outLines.pop();
+        for (const l of outLines) {
+          if (!l.trim()) continue;
+          const obj = JSON.parse(l);
+          if (obj.id) m.set(obj.id, obj);
+        }
+        if ([1, 2, 3, 4].every((id) => m.has(id))) {
+          clearTimeout(timer);
+          resolve(m);
+          return;
+        }
+        setTimeout(poll, 20);
+      };
+      poll();
+    });
+    child.stdin.end();
+    await new Promise((r) => child.on('exit', r));
+
+    assert.equal(byId.get(2).result.structuredContent.filter.pool, 'other');
+    assert.equal(byId.get(2).result.structuredContent.totals.steps, 3);
+    const calRes = byId.get(3).result.structuredContent.dashboard.settings;
+    assert.equal(calRes.fiveHourLimitQu, 25);
+    assert.equal(calRes.weeklyLimitQu, 100);
+    assert.equal(calRes.otherFiveHourLimitQu, 30);
+    assert.equal(calRes.otherWeeklyLimitQu, 120);
+    const allSummaryText = byId.get(4).result.content[0].text;
+    assert.ok(allSummaryText.includes('Gemini 额度池'), `missing Gemini line: ${allSummaryText}`);
+    assert.ok(allSummaryText.includes('其他模型池'), `missing Other line: ${allSummaryText}`);
+    assert.ok(allSummaryText.includes('Gemini 周') && allSummaryText.includes('其他 周'), `missing split today line: ${allSummaryText}`);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

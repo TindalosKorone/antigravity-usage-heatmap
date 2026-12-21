@@ -15,10 +15,19 @@ export const DEFAULT_MODEL_WEIGHTS = {
   legacy: 0.75,
 };
 
+export const OTHER_DEFAULT_LIMITS = {
+  free: { fiveHourLimitQu: 2, weeklyLimitQu: 8 },
+  pro: { fiveHourLimitQu: 10, weeklyLimitQu: 40 },
+  ultra5x: { fiveHourLimitQu: 50, weeklyLimitQu: 200 },
+  ultra20x: { fiveHourLimitQu: 200, weeklyLimitQu: 800 },
+};
+
 export const DEFAULT_SETTINGS = {
   planPreset: 'pro',
   fiveHourLimitQu: 25,
   weeklyLimitQu: 100,
+  otherFiveHourLimitQu: 10,
+  otherWeeklyLimitQu: 40,
   weeklyMode: 'rolling7d',
   weeklyResetDay: 1,
   weeklyResetHour: 0,
@@ -27,6 +36,9 @@ export const DEFAULT_SETTINGS = {
   lastCalibratedAt: null,
   calibratedFiveHour: false,
   calibratedWeekly: false,
+  calibratedOtherFiveHour: false,
+  calibratedOtherWeekly: false,
+  lastCalibratedOtherAt: null,
 };
 
 const tzValidityCache = new Map();
@@ -138,6 +150,13 @@ export function normalizeSettings(input) {
   const weeklyLimitQu = Number.isFinite(Number(src.weeklyLimitQu)) && Number(src.weeklyLimitQu) > 0
     ? Number(src.weeklyLimitQu)
     : DEFAULT_SETTINGS.weeklyLimitQu;
+  const otherPresetDefaults = OTHER_DEFAULT_LIMITS[planPreset] || OTHER_DEFAULT_LIMITS.pro;
+  const otherFiveHourLimitQu = Number.isFinite(Number(src.otherFiveHourLimitQu)) && Number(src.otherFiveHourLimitQu) > 0
+    ? Number(src.otherFiveHourLimitQu)
+    : otherPresetDefaults.fiveHourLimitQu;
+  const otherWeeklyLimitQu = Number.isFinite(Number(src.otherWeeklyLimitQu)) && Number(src.otherWeeklyLimitQu) > 0
+    ? Number(src.otherWeeklyLimitQu)
+    : otherPresetDefaults.weeklyLimitQu;
 
   const weightsIn = src.modelWeights && typeof src.modelWeights === 'object' ? src.modelWeights : {};
   const modelWeights = { ...DEFAULT_MODEL_WEIGHTS };
@@ -152,6 +171,8 @@ export function normalizeSettings(input) {
     planPreset,
     fiveHourLimitQu,
     weeklyLimitQu,
+    otherFiveHourLimitQu,
+    otherWeeklyLimitQu,
     weeklyMode,
     weeklyResetDay,
     weeklyResetHour,
@@ -160,6 +181,9 @@ export function normalizeSettings(input) {
     lastCalibratedAt: typeof src.lastCalibratedAt === 'string' ? src.lastCalibratedAt : null,
     calibratedFiveHour: Boolean(src.calibratedFiveHour),
     calibratedWeekly: Boolean(src.calibratedWeekly),
+    calibratedOtherFiveHour: Boolean(src.calibratedOtherFiveHour),
+    calibratedOtherWeekly: Boolean(src.calibratedOtherWeekly),
+    lastCalibratedOtherAt: typeof src.lastCalibratedOtherAt === 'string' ? src.lastCalibratedOtherAt : null,
   };
 }
 

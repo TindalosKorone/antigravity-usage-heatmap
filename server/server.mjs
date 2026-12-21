@@ -37,6 +37,7 @@ const RESOURCE_META = {
 const DATA_DIR = resolveDataDir();
 
 const usageArgsSchema = z.object({
+  pool: z.enum(['all', 'gemini', 'other']).optional(),
   model: z.string().min(1).optional(),
   timezone: z.string().min(1).optional(),
   forceRescan: z.boolean().optional(),
@@ -44,6 +45,7 @@ const usageArgsSchema = z.object({
 
 const dayDetailArgsSchema = z.object({
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'date must be YYYY-MM-DD'),
+  pool: z.enum(['all', 'gemini', 'other']).optional(),
   model: z.string().min(1).optional(),
   timezone: z.string().min(1).optional(),
 });
@@ -59,11 +61,17 @@ const modelWeightsSchema = z
   .strict();
 
 const calibrationArgsSchema = z.object({
+  pool: z.enum(['gemini', 'other']).optional(),
+  viewPool: z.enum(['all', 'gemini', 'other']).optional(),
   planPreset: z.enum(['free', 'pro', 'ultra', 'ultra5x', 'ultra20x', 'auto', 'custom']).optional(),
   fiveHourLimitQu: z.number().positive().max(100000).optional(),
   weeklyLimitQu: z.number().positive().max(1000000).optional(),
+  otherFiveHourLimitQu: z.number().positive().max(100000).optional(),
+  otherWeeklyLimitQu: z.number().positive().max(1000000).optional(),
   observedFiveHourRemainingPct: z.number().min(0).max(100).optional(),
   observedWeeklyRemainingPct: z.number().min(0).max(100).optional(),
+  observedOtherFiveHourRemainingPct: z.number().min(0).max(100).optional(),
+  observedOtherWeeklyRemainingPct: z.number().min(0).max(100).optional(),
   weeklyMode: z.enum(['rolling7d', 'fixedWeekly']).optional(),
   weeklyResetDay: z.number().int().min(0).max(6).optional(),
   weeklyResetHour: z.number().int().min(0).max(23).optional(),
@@ -75,6 +83,11 @@ const calibrationArgsSchema = z.object({
 const USAGE_INPUT_JSON_SCHEMA = {
   type: 'object',
   properties: {
+    pool: {
+      type: 'string',
+      enum: ['all', 'gemini', 'other'],
+      description: 'Quota pool filter: "gemini" (Gemini models), "other" (Claude/GPT/3P models), or "all" (split overview).',
+    },
     model: {
       type: 'string',
       description: 'Optional model ID filter, or "all" for all models.',
@@ -94,30 +107,60 @@ const USAGE_INPUT_JSON_SCHEMA = {
 const CALIBRATION_INPUT_JSON_SCHEMA = {
   type: 'object',
   properties: {
+    pool: {
+      type: 'string',
+      enum: ['gemini', 'other'],
+      description: 'Target quota pool for manual limit or observed remaining % calibration ("gemini" or "other").',
+    },
+    viewPool: {
+      type: 'string',
+      enum: ['all', 'gemini', 'other'],
+      description: 'Optional dashboard view pool to return after saving settings.',
+    },
     planPreset: {
       type: 'string',
       enum: ['free', 'pro', 'ultra5x', 'ultra20x', 'ultra', 'auto', 'custom'],
-      description: 'Subscription preset used to estimate 5h and weekly quota limits: free, pro (1x), ultra5x (5x, alias ultra), ultra20x (20x), auto, or custom.',
+      description: 'Subscription preset used to estimate 5h and weekly quota limits for both pools: free, pro (1x), ultra5x (5x, alias ultra), ultra20x (20x), auto, or custom.',
     },
     fiveHourLimitQu: {
       type: 'number',
-      description: 'Manual 5-hour quota limit in QU (1 QU = 1M weighted input-equivalent tokens).',
+      description: 'Manual 5-hour quota limit in QU for target pool (default gemini).',
     },
     weeklyLimitQu: {
       type: 'number',
-      description: 'Manual weekly quota limit in QU.',
+      description: 'Manual weekly quota limit in QU for target pool (default gemini).',
+    },
+    otherFiveHourLimitQu: {
+      type: 'number',
+      description: 'Explicit manual 5-hour quota limit in QU for the other (Claude/GPT) pool.',
+    },
+    otherWeeklyLimitQu: {
+      type: 'number',
+      description: 'Explicit manual weekly quota limit in QU for the other (Claude/GPT) pool.',
     },
     observedFiveHourRemainingPct: {
       type: 'number',
       minimum: 0,
       maximum: 100,
-      description: 'Observed remaining 5-hour quota percentage (0-100) from Antigravity UI.',
+      description: 'Observed remaining 5-hour quota percentage (0-100) for target pool (default gemini).',
     },
     observedWeeklyRemainingPct: {
       type: 'number',
       minimum: 0,
       maximum: 100,
-      description: 'Observed remaining weekly quota percentage (0-100) from Antigravity UI.',
+      description: 'Observed remaining weekly quota percentage (0-100) for target pool (default gemini).',
+    },
+    observedOtherFiveHourRemainingPct: {
+      type: 'number',
+      minimum: 0,
+      maximum: 100,
+      description: 'Explicit observed remaining 5-hour quota percentage (0-100) for the other (Claude/GPT) pool.',
+    },
+    observedOtherWeeklyRemainingPct: {
+      type: 'number',
+      minimum: 0,
+      maximum: 100,
+      description: 'Explicit observed remaining weekly quota percentage (0-100) for the other (Claude/GPT) pool.',
     },
     weeklyMode: {
       type: 'string',
@@ -211,6 +254,11 @@ const TOOLS = [
           type: 'string',
           description: 'Local date in YYYY-MM-DD format.',
         },
+        pool: {
+          type: 'string',
+          enum: ['all', 'gemini', 'other'],
+          description: 'Optional quota pool filter ("all", "gemini", or "other").',
+        },
         model: {
           type: 'string',
           description: 'Optional model ID filter, or "all".',
@@ -274,14 +322,32 @@ function formatSummaryText(payload) {
   const wk = payload.weekly;
   const td = payload.today;
   const tot = payload.totals;
+  const poolFilter = payload.filter?.pool || 'all';
+  const poolLabel =
+    poolFilter === 'gemini' ? 'Gemini 额度池' : poolFilter === 'other' ? '其他模型池（Claude/GPT）' : '全部视图（分池统计）';
   const modelLabel = payload.filter.model === 'all' ? '全部模型' : payload.filter.model;
-  return [
-    `Antigravity 用量摘要（${modelLabel} | 预设: ${payload.settings.planPreset} | 时区: ${payload.timezone}）`,
-    `- 5 小时窗口：已用 ${fh.usedPct}%（${fh.usedQu} / ${fh.limitQu} QU），剩余 ${fh.remainingPct}%，步数 ${fh.steps}`,
-    `- 周额度（${wk.mode === 'fixedWeekly' ? '固定周重置' : '滚动 7 天'}）：已用 ${wk.usedPct}%（${wk.usedQu} / ${wk.limitQu} QU），剩余 ${wk.remainingPct}%，预计 7 日 ${wk.projected7dPct}%`,
-    `- 今日（${td.date}）：${td.qu} QU，周占比 ${td.weeklyPct}%，5h 峰值 ${td.peakFiveHourPct}%，步数 ${td.steps}`,
-    `- 累计：活跃 ${tot.activeDays} 天，当前连续 ${tot.currentStreak} 天（最长 ${tot.longestStreak} 天），总步数 ${tot.steps}，总 ${tot.totalQu} QU，缓存命中率 ${tot.cacheHitRate}%`,
-  ].join('\n');
+  const lines = [
+    `Antigravity 用量摘要（${poolLabel} | ${modelLabel} | 预设: ${payload.settings.planPreset} | 时区: ${payload.timezone}）`,
+  ];
+  if (poolFilter === 'all' && payload.filter.model === 'all' && payload.pools) {
+    const g = payload.pools.gemini;
+    const o = payload.pools.other;
+    lines.push(
+      `- Gemini 额度池：5h 已用 ${g.fiveHour.usedPct}%（${g.fiveHour.usedQu}/${g.fiveHour.limitQu} QU，余 ${g.fiveHour.remainingPct}%）| 周已用 ${g.weekly.usedPct}%（${g.weekly.usedQu}/${g.weekly.limitQu} QU，余 ${g.weekly.remainingPct}%）`
+    );
+    lines.push(
+      `- 其他模型池（Claude/GPT）：5h 已用 ${o.fiveHour.usedPct}%（${o.fiveHour.usedQu}/${o.fiveHour.limitQu} QU，余 ${o.fiveHour.remainingPct}%）| 周已用 ${o.weekly.usedPct}%（${o.weekly.usedQu}/${o.weekly.limitQu} QU，余 ${o.weekly.remainingPct}%）`
+    );
+    lines.push(
+      `- 今日（${td.date}）：共 ${td.qu} QU（Gemini 周 ${g.today.weeklyPct}% / 其他 周 ${o.today.weeklyPct}%），步数 ${td.steps}`
+    );
+  } else {
+    lines.push(`- 5 小时窗口：已用 ${fh.usedPct}%（${fh.usedQu} / ${fh.limitQu} QU），剩余 ${fh.remainingPct}%，步数 ${fh.steps}`);
+    lines.push(`- 周额度（${wk.mode === 'fixedWeekly' ? '固定周重置' : '滚动 7 天'}）：已用 ${wk.usedPct}%（${wk.usedQu} / ${wk.limitQu} QU），剩余 ${wk.remainingPct}%，预计 7 日 ${wk.projected7dPct}%`);
+    lines.push(`- 今日（${td.date}）：${td.qu} QU，周占比 ${td.weeklyPct}%，5h 峰值 ${td.peakFiveHourPct}%，步数 ${td.steps}`);
+  }
+  lines.push(`- 累计：活跃 ${tot.activeDays} 天，当前连续 ${tot.currentStreak} 天（最长 ${tot.longestStreak} 天），总步数 ${tot.steps}，总 ${tot.totalQu} QU，缓存命中率 ${tot.cacheHitRate}%`);
+  return lines.join('\n');
 }
 
 function formatDayDetailText(detail) {
@@ -296,12 +362,15 @@ function formatDayDetailText(detail) {
 async function handleGetUsage(rawArgs) {
   const args = usageArgsSchema.parse(rawArgs || {});
   const settings = loadSettings(DATA_DIR);
-  const allowRecentCache = Boolean(!args.forceRescan && args.model && args.model !== 'all');
+  const allowRecentCache = Boolean(
+    !args.forceRescan && ((args.model && args.model !== 'all') || (args.pool && args.pool !== 'all'))
+  );
   const parsedData = await scanUsageDataAsync(DATA_DIR, {
     forceRescan: args.forceRescan,
     allowRecentCache,
   });
   const dashboard = buildDashboardPayload(parsedData, settings, {
+    pool: args.pool,
     model: args.model,
     timezone: args.timezone,
     dataDir: DATA_DIR,
@@ -318,6 +387,7 @@ async function handleGetDayDetail(rawArgs) {
   const parsedData = await scanUsageDataAsync(DATA_DIR, { allowRecentCache: true });
   const detail = buildDayDetail(parsedData, settings, {
     date: args.date,
+    pool: args.pool,
     model: args.model,
     timezone: args.timezone,
   });
@@ -349,19 +419,27 @@ async function handleCalibration(rawArgs) {
     },
   };
   const needPeaks = args.planPreset === 'auto';
-  const metrics = computeCalibrationMetrics(parsedData, preSettings, Date.now(), needPeaks);
+  const metrics = computeCalibrationMetrics(
+    parsedData,
+    preSettings,
+    Date.now(),
+    needPeaks,
+    args.pool === 'other' ? 'other' : 'gemini'
+  );
 
   const { settings: nextSettings, warnings, message } = applyCalibration(
     currentSettings,
     args,
-    metrics.fiveHourUsedQu,
-    metrics.weeklyUsedQu,
-    metrics.peak5hQu,
-    metrics.peak7dQu
+    metrics.byPool.gemini.fiveHourUsedQu,
+    metrics.byPool.gemini.weeklyUsedQu,
+    metrics.byPool.gemini.peak5hQu,
+    metrics.byPool.gemini.peak7dQu,
+    metrics.byPool.other
   );
 
   const saved = saveSettings(DATA_DIR, nextSettings);
   const dashboard = buildDashboardPayload(parsedData, saved, {
+    pool: args.viewPool || (args.pool ? args.pool : 'all'),
     model: 'all',
     dataDir: DATA_DIR,
   });

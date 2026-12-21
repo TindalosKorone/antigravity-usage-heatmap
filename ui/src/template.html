@@ -70,43 +70,72 @@
 
     <!-- Main Dashboard Content -->
     <main id="dashboard" class="dashboard-content">
+      <!-- Quota Pool Switcher -->
+      <section id="pool-bar" class="pool-bar" role="tablist" aria-label="独立额度池切换">
+        <button type="button" class="pool-tab" data-pool="gemini" role="tab" aria-selected="false">
+          <span class="pool-tab-head">
+            <span class="pool-dot is-gemini" aria-hidden="true"></span>
+            <span class="pool-tab-title">Gemini 额度池</span>
+          </span>
+          <span id="pool-meta-gemini" class="pool-tab-meta tabular">5h --% · 周 --%</span>
+        </button>
+        <button type="button" class="pool-tab" data-pool="other" role="tab" aria-selected="false">
+          <span class="pool-tab-head">
+            <span class="pool-dot is-other" aria-hidden="true"></span>
+            <span class="pool-tab-title">其他模型池 (Claude / GPT)</span>
+          </span>
+          <span id="pool-meta-other" class="pool-tab-meta tabular">5h --% · 周 --%</span>
+        </button>
+        <button type="button" class="pool-tab active" data-pool="all" role="tab" aria-selected="true">
+          <span class="pool-tab-head">
+            <span class="pool-dot is-all" aria-hidden="true"></span>
+            <span class="pool-tab-title">全部活动视图</span>
+          </span>
+          <span id="pool-meta-all" class="pool-tab-meta tabular">分池显示 · 互不混算</span>
+        </button>
+      </section>
+
       <!-- Hero Quota Cards -->
       <section class="hero-grid" aria-label="额度概览">
         <!-- 5-Hour Rolling Quota -->
         <article id="card-five-hour" class="card hero-card">
           <div class="card-head">
             <div>
-              <h2 class="card-title">5小时滚动额度</h2>
+              <h2 id="fh-card-title" class="card-title">5小时滚动额度</h2>
               <span id="fh-window-label" class="card-sub">滚动窗口 · 10分钟粒度</span>
             </div>
             <span id="fh-cal-badge" class="badge badge-subtle">估算</span>
           </div>
 
-          <div class="quota-hero-row">
-            <div class="quota-main-num">
-              <span id="fh-used-pct" class="big-pct">--%</span>
-              <span class="pct-label">已用</span>
+          <div id="fh-single-view">
+            <div class="quota-hero-row">
+              <div class="quota-main-num">
+                <span id="fh-used-pct" class="big-pct">--%</span>
+                <span class="pct-label">已用</span>
+              </div>
+              <div class="quota-rem-block">
+                <span class="rem-value" id="fh-rem-pct">剩余 --%</span>
+                <span class="qu-ratio" id="fh-qu-ratio">-- / -- QU</span>
+              </div>
             </div>
-            <div class="quota-rem-block">
-              <span class="rem-value" id="fh-rem-pct">剩余 --%</span>
-              <span class="qu-ratio" id="fh-qu-ratio">-- / -- QU</span>
+
+            <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="fh-progress-track">
+              <div id="fh-progress-bar" class="progress-fill level-ok" style="width: 0%"></div>
+            </div>
+
+            <div class="quota-meta-grid">
+              <div class="mini-stat">
+                <span class="mini-label">Token 分布</span>
+                <span id="fh-tokens" class="mini-value tabular">输入 -- · 缓存 -- · 输出 --</span>
+              </div>
+              <div class="mini-stat">
+                <span class="mini-label">下次恢复</span>
+                <span id="fh-recovery" class="mini-value tabular">--</span>
+              </div>
             </div>
           </div>
 
-          <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="fh-progress-track">
-            <div id="fh-progress-bar" class="progress-fill level-ok" style="width: 0%"></div>
-          </div>
-
-          <div class="quota-meta-grid">
-            <div class="mini-stat">
-              <span class="mini-label">Token 分布</span>
-              <span id="fh-tokens" class="mini-value tabular">输入 -- · 缓存 -- · 输出 --</span>
-            </div>
-            <div class="mini-stat">
-              <span class="mini-label">下次恢复</span>
-              <span id="fh-recovery" class="mini-value tabular">--</span>
-            </div>
-          </div>
+          <div id="fh-split-view" class="split-pool-rows hidden"></div>
 
           <div class="sparkline-section">
             <div class="sparkline-head">
@@ -121,37 +150,41 @@
         <article id="card-weekly" class="card hero-card">
           <div class="card-head">
             <div>
-              <h2 class="card-title">周订阅额度</h2>
+              <h2 id="wk-card-title" class="card-title">周订阅额度</h2>
               <span id="wk-mode-label" class="card-sub">滚动 7 天</span>
             </div>
             <span id="wk-cal-badge" class="badge badge-subtle">估算</span>
           </div>
 
-          <div class="quota-hero-row">
-            <div class="quota-main-num">
-              <span id="wk-used-pct" class="big-pct">--%</span>
-              <span class="pct-label">已用</span>
+          <div id="wk-single-view">
+            <div class="quota-hero-row">
+              <div class="quota-main-num">
+                <span id="wk-used-pct" class="big-pct">--%</span>
+                <span class="pct-label">已用</span>
+              </div>
+              <div class="quota-rem-block">
+                <span class="rem-value" id="wk-rem-pct">剩余 --%</span>
+                <span class="qu-ratio" id="wk-qu-ratio">-- / -- QU</span>
+              </div>
             </div>
-            <div class="quota-rem-block">
-              <span class="rem-value" id="wk-rem-pct">剩余 --%</span>
-              <span class="qu-ratio" id="wk-qu-ratio">-- / -- QU</span>
+
+            <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="wk-progress-track">
+              <div id="wk-progress-bar" class="progress-fill level-ok" style="width: 0%"></div>
+            </div>
+
+            <div class="quota-meta-grid">
+              <div class="mini-stat">
+                <span class="mini-label">日均消耗 / 7日预测</span>
+                <span id="wk-burn-rate" class="mini-value tabular">-- / --</span>
+              </div>
+              <div class="mini-stat">
+                <span class="mini-label">重置 / 滚出</span>
+                <span id="wk-reset" class="mini-value tabular">--</span>
+              </div>
             </div>
           </div>
 
-          <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="wk-progress-track">
-            <div id="wk-progress-bar" class="progress-fill level-ok" style="width: 0%"></div>
-          </div>
-
-          <div class="quota-meta-grid">
-            <div class="mini-stat">
-              <span class="mini-label">日均消耗 / 7日预测</span>
-              <span id="wk-burn-rate" class="mini-value tabular">-- / --</span>
-            </div>
-            <div class="mini-stat">
-              <span class="mini-label">重置 / 滚出</span>
-              <span id="wk-reset" class="mini-value tabular">--</span>
-            </div>
-          </div>
+          <div id="wk-split-view" class="split-pool-rows hidden"></div>
 
           <div class="sparkline-section">
             <div class="sparkline-head">
@@ -320,17 +353,27 @@
         <form id="settings-form" class="modal-body">
           <div id="modal-feedback" class="modal-feedback hidden"></div>
 
-          <div class="form-group">
-            <label for="cfg-preset" class="form-label">订阅套餐预设</label>
-            <select id="cfg-preset" class="select-input full-width">
-              <option value="free">Free / AI Plus</option>
-              <option value="pro">Google AI Pro (1x)</option>
-              <option value="ultra5x">Google AI Ultra (5x)</option>
-              <option value="ultra20x">Google AI Ultra (20x)</option>
-              <option value="auto">按历史峰值自适应</option>
-              <option value="custom">自定义上限</option>
-            </select>
+          <div class="form-row-2">
+            <div class="form-group">
+              <label for="cfg-preset" class="form-label">订阅套餐预设</label>
+              <select id="cfg-preset" class="select-input full-width">
+                <option value="free">Free / AI Plus</option>
+                <option value="pro">Google AI Pro (1x)</option>
+                <option value="ultra5x">Google AI Ultra (5x)</option>
+                <option value="ultra20x">Google AI Ultra (20x)</option>
+                <option value="auto">按历史峰值自适应</option>
+                <option value="custom">自定义上限</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="cfg-cal-pool" class="form-label">校准目标额度池</label>
+              <select id="cfg-cal-pool" class="select-input full-width">
+                <option value="gemini">Gemini 额度池</option>
+                <option value="other">其他模型池 (Claude / GPT)</option>
+              </select>
+            </div>
           </div>
+          <p class="form-hint">切换套餐预设会同步更新两个池子的默认基线；下方的手动上限与剩余 % 校准仅作用于所选额度池。</p>
 
           <div class="form-section">
             <div class="form-section-title">一键剩余额度校准（推荐）</div>
