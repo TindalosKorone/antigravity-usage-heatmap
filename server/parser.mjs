@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { loadTranscriptCache, saveTranscriptCache } from './store.mjs';
+import { commitCacheDelta, loadCacheStore } from './store.mjs';
 
 const SKIP_TYPE_BUFS = [
   Buffer.from('"type":"GENERIC"'),
@@ -13,16 +13,26 @@ const SKIP_TYPE_BUFS = [
 const KEY_IN_BUF = Buffer.from('"input_tokens"');
 const KEY_OUT_BUF = Buffer.from('"output_tokens"');
 
-const RE_IN = /"input_tokens"\s*:\s*(\d+)/;
-const RE_CA = /"cache_read_tokens"\s*:\s*(\d+)/;
-const RE_OUT = /"output_tokens"\s*:\s*(\d+)/;
+const RE_IN = /"input_tokens"\s*:\s*(\d+)(?=\s*[,}])/;
+const RE_CA = /"cache_read_tokens"\s*:\s*(\d+)(?=\s*[,}])/;
+const RE_OUT = /"output_tokens"\s*:\s*(\d+)(?=\s*[,}])/;
 const RE_TS = /"created_at"\s*:\s*"([^"]+)"/;
 const RE_MODEL = /"model"\s*:\s*"([^"]+)"/;
 const RE_TYPE = /"type"\s*:\s*"([^"]+)"/;
 
 const RECENT_CACHE_TTL_MS = 5000;
+const CHUNK_SIZE = 512 * 1024;
+const HEADER_PREFIX_BYTES = 640;
+const MAX_FALLBACK_LINE_BYTES = 4 * 1024 * 1024;
+const COLD_AGE_MS = 8 * 24 * 60 * 60 * 1000;
+const COLD_BUCKET_MS = 5 * 60 * 1000;
+const YIELD_EVERY_FILES = 32;
+const YIELD_SLICE_MS = 15;
 
 const memoryCache = new Map();
+const inFlightScans = new Map();
+const dataDirQueues = new Map();
+let nextScanVersion = 1;
 
 function dedupeResolvedPaths(paths) {
   const seen = new Set();
@@ -32,8 +42,15 @@ function dedupeResolvedPaths(paths) {
     const trimmed = p.trim();
     if (!trimmed) continue;
     const resolved = path.resolve(trimmed);
-    if (!seen.has(resolved)) {
-      seen.add(resolved);
+    let canonical = resolved;
+    try {
+      canonical = fs.realpathSync.native(resolved);
+    } catch {
+      canonical = resolved;
+    }
+    const key = process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+    if (!seen.has(key)) {
+      seen.add(key);
       out.push(resolved);
     }
   }
@@ -57,6 +74,7 @@ export function getAntigravityDataDirs(options = {}) {
     process.env.ANTIGRAVITY_APP_DATA_DIR || '',
     path.join(os.homedir(), '.gemini', 'antigravity-cli'),
     path.join(os.homedir(), '.gemini', 'antigravity'),
+    path.join(os.homedir(), '.gemini', 'antigravity-ide'),
   ]);
   const existing = candidates.filter((dir) => {
     try {
@@ -118,153 +136,262 @@ function parseLineFallback(lineBuf, modelToIdx, models) {
   };
 }
 
-function parseTranscriptBuffer(buf, baseOffset, modelToIdx, models) {
+function copyPrefix(parts, extraSlice, maxBytes) {
+  const chunks = [];
+  let remaining = maxBytes;
+  for (let i = 0; i < parts.length && remaining > 0; i += 1) {
+    const p = parts[i];
+    if (p.length <= remaining) {
+      chunks.push(p);
+      remaining -= p.length;
+    } else {
+      chunks.push(p.subarray(0, remaining));
+      remaining = 0;
+    }
+  }
+  if (extraSlice && extraSlice.length > 0 && remaining > 0) {
+    chunks.push(extraSlice.length <= remaining ? extraSlice : extraSlice.subarray(0, remaining));
+  }
+  return chunks.length === 1 ? Buffer.from(chunks[0]) : Buffer.concat(chunks);
+}
+
+function processLine(lineBuf, totalLineLen, hasNewline, lastByte, isOversizedHead, modelToIdx, models, records) {
+  if (totalLineLen <= 2) {
+    return hasNewline;
+  }
+
+  // Never trust header regex or fast skip on an incomplete EOF line without newline:
+  // validate the full line with JSON.parse so partial writes cannot double-count or truncate.
+  if (!hasNewline) {
+    if (isOversizedHead) {
+      return false;
+    }
+    const mayHaveTokens = lineBuf.indexOf(KEY_IN_BUF) !== -1 || lineBuf.indexOf(KEY_OUT_BUF) !== -1;
+    if (mayHaveTokens) {
+      const fb = parseLineFallback(lineBuf, modelToIdx, models);
+      if (fb.parsed) {
+        if (fb.record) records.push(fb.record);
+        return true;
+      }
+      return false;
+    }
+    if (lastByte === 0x7d) {
+      try {
+        JSON.parse(lineBuf.toString('utf8'));
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  // Fast skip for common non-token step types on tiny header prefix (newline-terminated line)
+  const head = lineBuf.subarray(0, Math.min(lineBuf.length, 260));
+  let skip = false;
+  for (let k = 0; k < SKIP_TYPE_BUFS.length; k += 1) {
+    if (head.indexOf(SKIP_TYPE_BUFS[k]) !== -1) {
+      if (head.indexOf(KEY_IN_BUF) === -1 && head.indexOf(KEY_OUT_BUF) === -1) {
+        skip = true;
+      }
+      break;
+    }
+  }
+  if (skip) {
+    return true;
+  }
+
+  // Fast extract from header metadata slice (<= 640 bytes)
+  const metaBuf = lineBuf.subarray(0, Math.min(lineBuf.length, HEADER_PREFIX_BYTES));
+  const hasIn = metaBuf.indexOf(KEY_IN_BUF) !== -1;
+  const hasOut = hasIn || metaBuf.indexOf(KEY_OUT_BUF) !== -1;
+
+  if (hasOut) {
+    const s = metaBuf.toString('utf8');
+    const mTs = RE_TS.exec(s);
+    const mIn = RE_IN.exec(s);
+    const mOut = RE_OUT.exec(s);
+    const mCa = RE_CA.exec(s);
+    const mModel = RE_MODEL.exec(s);
+    const mType = RE_TYPE.exec(s);
+    const needsFallback =
+      totalLineLen > HEADER_PREFIX_BYTES &&
+      !isOversizedHead &&
+      ((s.includes('"cache_read_tokens"') && !mCa) ||
+        (s.includes('"model"') && !mModel) ||
+        (!mModel && (!mType || mType[1] !== 'CHECKPOINT')));
+
+    const completeInMeta =
+      !needsFallback && mTs && (mIn || mOut) && (totalLineLen <= HEADER_PREFIX_BYTES || (mIn && mOut));
+    if (completeInMeta) {
+      const tsMs = Date.parse(mTs[1]);
+      if (Number.isFinite(tsMs) && tsMs > 0) {
+        const rawModel = mModel && mModel[1] ? mModel[1].trim() : '';
+        const model = rawModel || (mType && mType[1] === 'CHECKPOINT' ? 'checkpoint' : 'legacy');
+        const modelIdx = internModel(model, modelToIdx, models);
+        const inputTokens = mIn ? toNonNegInt(mIn[1]) : 0;
+        const cacheReadTokens = mCa ? toNonNegInt(mCa[1]) : 0;
+        const outputTokens = mOut ? toNonNegInt(mOut[1]) : 0;
+        records.push([tsMs, modelIdx, inputTokens, cacheReadTokens, outputTokens]);
+        return true;
+      }
+    }
+  }
+
+  if (isOversizedHead) {
+    return true;
+  }
+
+  const mayHaveTokens = hasOut || lineBuf.indexOf(KEY_IN_BUF) !== -1 || lineBuf.indexOf(KEY_OUT_BUF) !== -1;
+  if (mayHaveTokens) {
+    const fb = parseLineFallback(lineBuf, modelToIdx, models);
+    if (fb.parsed && fb.record) {
+      records.push(fb.record);
+    }
+  }
+  return true;
+}
+
+function parseTranscriptStream(filePath, fromOffset, totalSize, modelToIdx, models) {
   const records = [];
-  const len = buf.length;
-  let pos = 0;
-  let parsedBytes = baseOffset;
-
-  while (pos < len) {
-    const rawNl = buf.indexOf(0x0a, pos);
-    const hasNewline = rawNl !== -1;
-    const nl = hasNewline ? rawNl : len;
-    let lineEnd = nl;
-    if (lineEnd > pos && buf[lineEnd - 1] === 0x0d) {
-      lineEnd -= 1;
-    }
-    const lineLen = lineEnd - pos;
-
-    if (lineLen <= 2) {
-      if (hasNewline) parsedBytes = baseOffset + rawNl + 1;
-      else parsedBytes = baseOffset + len;
-      pos = hasNewline ? rawNl + 1 : len;
-      continue;
-    }
-
-    // Fast skip for common non-token step types on tiny header prefix
-    const headEnd = pos + Math.min(lineLen, 260);
-    const head = buf.subarray(pos, headEnd);
-    let skip = false;
-    for (let k = 0; k < SKIP_TYPE_BUFS.length; k += 1) {
-      if (head.indexOf(SKIP_TYPE_BUFS[k]) !== -1) {
-        if (head.indexOf(KEY_IN_BUF) === -1 && head.indexOf(KEY_OUT_BUF) === -1) {
-          skip = true;
-        }
-        break;
-      }
-    }
-
-    if (skip) {
-      if (hasNewline) {
-        parsedBytes = baseOffset + rawNl + 1;
-      } else {
-        // Confirm EOF non-newline line is actually complete JSON before consuming it
-        const lastByte = buf[lineEnd - 1];
-        if (lastByte === 0x7d) {
-          parsedBytes = baseOffset + len;
-        }
-      }
-      pos = hasNewline ? rawNl + 1 : len;
-      continue;
-    }
-
-    // Fast extract from header metadata slice (<= 640 bytes)
-    const metaLen = Math.min(lineLen, 640);
-    const metaBuf = buf.subarray(pos, pos + metaLen);
-    const hasIn = metaBuf.indexOf(KEY_IN_BUF) !== -1;
-    const hasOut = hasIn || metaBuf.indexOf(KEY_OUT_BUF) !== -1;
-
-    let handled = false;
-    if (hasOut) {
-      const s = metaBuf.toString('utf8');
-      const mTs = RE_TS.exec(s);
-      const mIn = RE_IN.exec(s);
-      const mOut = RE_OUT.exec(s);
-      const completeInMeta = mTs && (mIn || mOut) && (lineLen <= 640 || (mIn && mOut));
-      if (completeInMeta) {
-        const tsMs = Date.parse(mTs[1]);
-        if (Number.isFinite(tsMs) && tsMs > 0) {
-          const mCa = RE_CA.exec(s);
-          const mModel = RE_MODEL.exec(s);
-          const mType = RE_TYPE.exec(s);
-          const rawModel = mModel && mModel[1] ? mModel[1].trim() : '';
-          const model = rawModel || (mType && mType[1] === 'CHECKPOINT' ? 'checkpoint' : 'legacy');
-          const modelIdx = internModel(model, modelToIdx, models);
-          const inputTokens = mIn ? toNonNegInt(mIn[1]) : 0;
-          const cacheReadTokens = mCa ? toNonNegInt(mCa[1]) : 0;
-          const outputTokens = mOut ? toNonNegInt(mOut[1]) : 0;
-          records.push([tsMs, modelIdx, inputTokens, cacheReadTokens, outputTokens]);
-          handled = true;
-          if (hasNewline) {
-            parsedBytes = baseOffset + rawNl + 1;
-          } else if (buf[lineEnd - 1] === 0x7d) {
-            parsedBytes = baseOffset + len;
-          }
-        }
-      }
-    }
-
-    if (!handled) {
-      const lineBuf = buf.subarray(pos, lineEnd);
-      const mayHaveTokens = hasOut || lineBuf.indexOf(KEY_IN_BUF) !== -1 || lineBuf.indexOf(KEY_OUT_BUF) !== -1;
-      if (mayHaveTokens) {
-        const fb = parseLineFallback(lineBuf, modelToIdx, models);
-        if (fb.parsed) {
-          if (fb.record) records.push(fb.record);
-          parsedBytes = hasNewline ? baseOffset + rawNl + 1 : baseOffset + len;
-        } else if (hasNewline) {
-          // Malformed middle line terminated by newline: advance past it safely
-          parsedBytes = baseOffset + rawNl + 1;
-        }
-        // If EOF line without newline failed JSON.parse, keep parsedBytes at previous newline!
-      } else if (hasNewline) {
-        parsedBytes = baseOffset + rawNl + 1;
-      } else if (buf[lineEnd - 1] === 0x7d) {
-        // Check tail line validity so partial writes at EOF aren't skipped
-        try {
-          JSON.parse(lineBuf.toString('utf8'));
-          parsedBytes = baseOffset + len;
-        } catch {
-          // Leave parsedBytes before this partial line
-        }
-      }
-    }
-
-    pos = hasNewline ? rawNl + 1 : len;
+  let parsedBytes = fromOffset;
+  if (totalSize <= fromOffset) {
+    return { records, parsedBytes };
   }
 
-  return { records, parsedBytes };
-}
-
-function parseTranscriptFull(filePath, modelToIdx, models) {
-  let buf;
-  try {
-    buf = fs.readFileSync(filePath);
-  } catch {
-    return { records: [], parsedBytes: 0 };
-  }
-  return parseTranscriptBuffer(buf, 0, modelToIdx, models);
-}
-
-function parseTranscriptDelta(filePath, fromOffset, totalSize, modelToIdx, models) {
-  const deltaLen = totalSize - fromOffset;
-  if (deltaLen <= 0) {
-    return { records: [], parsedBytes: fromOffset };
-  }
   let fd = -1;
   try {
     fd = fs.openSync(filePath, 'r');
-    const buf = Buffer.allocUnsafe(deltaLen);
-    let bytesRead = 0;
-    while (bytesRead < deltaLen) {
-      const n = fs.readSync(fd, buf, bytesRead, deltaLen - bytesRead, fromOffset + bytesRead);
-      if (n <= 0) break;
-      bytesRead += n;
+    const chunkBuf = Buffer.allocUnsafe(Math.min(CHUNK_SIZE, totalSize - fromOffset));
+    let readPos = fromOffset;
+    let carryParts = [];
+    let carryBytes = 0;
+    let isOversized = false;
+    let oversizedHead = null;
+    let lastNonCrByte = -1;
+
+    const appendCarry = (slice) => {
+      if (slice.length === 0) return;
+      if (slice[slice.length - 1] !== 0x0d) {
+        lastNonCrByte = slice[slice.length - 1];
+      } else if (slice.length >= 2) {
+        lastNonCrByte = slice[slice.length - 2];
+      }
+      carryBytes += slice.length;
+      if (isOversized) {
+        if (oversizedHead.length < HEADER_PREFIX_BYTES) {
+          const take = Math.min(HEADER_PREFIX_BYTES - oversizedHead.length, slice.length);
+          oversizedHead = Buffer.concat([oversizedHead, slice.subarray(0, take)]);
+        }
+        return;
+      }
+      if (carryBytes > MAX_FALLBACK_LINE_BYTES) {
+        oversizedHead = copyPrefix(carryParts, slice, HEADER_PREFIX_BYTES);
+        carryParts = [];
+        isOversized = true;
+        return;
+      }
+      carryParts.push(Buffer.from(slice));
+    };
+
+    const resetCarry = () => {
+      carryParts = [];
+      carryBytes = 0;
+      isOversized = false;
+      oversizedHead = null;
+      lastNonCrByte = -1;
+    };
+
+    while (readPos < totalSize) {
+      const toRead = Math.min(chunkBuf.length, totalSize - readPos);
+      const bytesRead = fs.readSync(fd, chunkBuf, 0, toRead, readPos);
+      if (bytesRead <= 0) break;
+
+      const chunk = bytesRead === chunkBuf.length ? chunkBuf : chunkBuf.subarray(0, bytesRead);
+      let pos = 0;
+
+      while (pos < bytesRead) {
+        const rawNl = chunk.indexOf(0x0a, pos);
+        if (rawNl === -1) {
+          appendCarry(chunk.subarray(pos, bytesRead));
+          pos = bytesRead;
+          break;
+        }
+
+        const seg = chunk.subarray(pos, rawNl);
+        let lineBuf;
+        let lineLen;
+        let lastByte;
+        let oversized = isOversized;
+
+        if (carryBytes === 0) {
+          let lineEnd = rawNl;
+          if (lineEnd > pos && chunk[lineEnd - 1] === 0x0d) lineEnd -= 1;
+          lineBuf = chunk.subarray(pos, lineEnd);
+          lineLen = lineBuf.length;
+          lastByte = lineLen > 0 ? lineBuf[lineLen - 1] : -1;
+        } else {
+          appendCarry(seg);
+          oversized = isOversized;
+          lineLen = carryBytes;
+          if (oversized) {
+            lineBuf = oversizedHead;
+            lastByte = lastNonCrByte;
+          } else {
+            let fullLine = Buffer.concat(carryParts);
+            if (fullLine.length > 0 && fullLine[fullLine.length - 1] === 0x0d) {
+              fullLine = fullLine.subarray(0, fullLine.length - 1);
+            }
+            lineBuf = fullLine;
+            lineLen = fullLine.length;
+            lastByte = lineLen > 0 ? fullLine[lineLen - 1] : -1;
+          }
+          resetCarry();
+        }
+
+        const consumed = processLine(
+          lineBuf,
+          lineLen,
+          true,
+          lastByte,
+          oversized,
+          modelToIdx,
+          models,
+          records
+        );
+        if (consumed) {
+          parsedBytes = readPos + rawNl + 1;
+        }
+        pos = rawNl + 1;
+      }
+
+      readPos += bytesRead;
     }
-    const slice = bytesRead < deltaLen ? buf.subarray(0, bytesRead) : buf;
-    return parseTranscriptBuffer(slice, fromOffset, modelToIdx, models);
+
+    // Handle EOF line without trailing newline
+    if (carryBytes > 0) {
+      let lineBuf;
+      let lineLen = carryBytes;
+      let lastByte = lastNonCrByte;
+      if (isOversized) {
+        lineBuf = oversizedHead;
+      } else {
+        let fullLine = Buffer.concat(carryParts);
+        if (fullLine.length > 0 && fullLine[fullLine.length - 1] === 0x0d) {
+          fullLine = fullLine.subarray(0, fullLine.length - 1);
+        }
+        lineBuf = fullLine;
+        lineLen = fullLine.length;
+        lastByte = lineLen > 0 ? fullLine[lineLen - 1] : -1;
+      }
+      if (processLine(lineBuf, lineLen, false, lastByte, isOversized, modelToIdx, models, records)) {
+        parsedBytes = readPos;
+      }
+    }
+
+    return { records, parsedBytes, error: false };
   } catch {
-    return parseTranscriptFull(filePath, modelToIdx, models);
+    return { records: [], parsedBytes: fromOffset, error: true };
   } finally {
     if (fd !== -1) {
       try {
@@ -274,6 +401,60 @@ function parseTranscriptDelta(filePath, fromOffset, totalSize, modelToIdx, model
       }
     }
   }
+}
+
+function countRecordSteps(records) {
+  let sum = 0;
+  for (let i = 0; i < records.length; i += 1) {
+    const s = records[i][5];
+    sum += s > 0 ? s : 1;
+  }
+  return sum;
+}
+
+export function compactRecords(records, coldCutoffMs) {
+  if (!Array.isArray(records) || records.length <= 1) return records || [];
+  const buckets = new Map();
+  const hot = [];
+
+  for (let i = 0; i < records.length; i += 1) {
+    const r = records[i];
+    const tsMs = r[0];
+    if (tsMs >= coldCutoffMs) {
+      hot.push(r);
+      continue;
+    }
+    const modelIdx = r[1];
+    const key = `${Math.floor(tsMs / COLD_BUCKET_MS)}:${modelIdx}`;
+    const inTok = r[2] || 0;
+    const caTok = r[3] || 0;
+    const outTok = r[4] || 0;
+    const steps = r[5] > 0 ? r[5] : 1;
+    let entry = buckets.get(key);
+    if (!entry) {
+      entry = { maxTsMs: tsMs, modelIdx, inTok, caTok, outTok, steps };
+      buckets.set(key, entry);
+    } else {
+      if (tsMs > entry.maxTsMs) entry.maxTsMs = tsMs;
+      entry.inTok += inTok;
+      entry.caTok += caTok;
+      entry.outTok += outTok;
+      entry.steps += steps;
+    }
+  }
+
+  if (buckets.size === 0) return records;
+
+  const cold = [];
+  for (const e of buckets.values()) {
+    if (e.steps > 1) {
+      cold.push([e.maxTsMs, e.modelIdx, e.inTok, e.caTok, e.outTok, e.steps]);
+    } else {
+      cold.push([e.maxTsMs, e.modelIdx, e.inTok, e.caTok, e.outTok]);
+    }
+  }
+  cold.sort((a, b) => a[0] - b[0]);
+  return hot.length > 0 ? cold.concat(hot) : cold;
 }
 
 function getDbSignature(antigravityDir) {
@@ -304,6 +485,24 @@ function normalizeDbTimestamp(raw) {
   return new Date(parsed).toISOString();
 }
 
+function allRecordsCold(records, cutoffMs) {
+  for (let i = 0; i < records.length; i += 1) {
+    if (records[i][0] >= cutoffMs) return false;
+  }
+  return true;
+}
+
+function removeCorruptCacheFiles(dataDir) {
+  const dbPath = path.join(dataDir, 'usage-cache.db');
+  for (const suffix of ['', '-wal', '-shm']) {
+    try {
+      fs.unlinkSync(`${dbPath}${suffix}`);
+    } catch {
+      // Ignore missing or busy files
+    }
+  }
+}
+
 function readConversationMetadata(antigravityDir) {
   const dbPath = path.join(antigravityDir, 'conversation_summaries.db');
   const metadata = {};
@@ -313,6 +512,11 @@ function readConversationMetadata(antigravityDir) {
   let db = null;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      db.exec('PRAGMA busy_timeout = 1000;');
+    } catch {
+      // Ignore if read-only driver rejects PRAGMA
+    }
     const rows = db
       .prepare(
         'SELECT conversation_id, title, parent_conversation_id, project_id, last_modified_time FROM conversation_summaries'
@@ -344,7 +548,7 @@ function readConversationMetadata(antigravityDir) {
   }
 }
 
-export function scanUsageData(dataDir, options = {}) {
+function initScanContext(dataDir, options = {}) {
   const startedAt = Date.now();
   const resolvedDataDir = path.resolve(dataDir);
   const forceRescan = Boolean(options.forceRescan);
@@ -352,8 +556,11 @@ export function scanUsageData(dataDir, options = {}) {
   const antigravityDirs = getAntigravityDataDirs(options);
   const antigravityDir = antigravityDirs[0];
   const dirsKey = antigravityDirs.join('\0');
+  const coldCutoffMs = Number.isFinite(options.coldCutoffMs)
+    ? options.coldCutoffMs
+    : startedAt - COLD_AGE_MS;
 
-  let mem = memoryCache.get(resolvedDataDir);
+  const mem = memoryCache.get(resolvedDataDir);
   if (
     !forceRescan &&
     allowRecentCache &&
@@ -362,7 +569,402 @@ export function scanUsageData(dataDir, options = {}) {
     startedAt - mem.lastScanAt < RECENT_CACHE_TTL_MS
   ) {
     return {
-      antigravityDir,
+      hit: {
+        antigravityDir,
+        antigravityDirs,
+        version: mem.version,
+        models: mem.models,
+        conversations: mem.conversations,
+        metadata: mem.metadata,
+        scan: {
+          filesScanned: mem.filesScanned,
+          cacheHits: mem.filesScanned,
+          cacheMisses: 0,
+          totalEvents: mem.totalEvents,
+          storedRecords: mem.storedRecords,
+          cacheBackend: 'sqlite',
+          durationMs: 0,
+          dbAvailable: mem.dbAvailable,
+          conversationCount: mem.conversationCount,
+        },
+      },
+    };
+  }
+
+  let cacheStore;
+  let models;
+  let modelToIdx;
+  let effectiveForceRescan = forceRescan;
+  if (!forceRescan && mem && mem.dirsKey === dirsKey) {
+    cacheStore = mem.cacheStore;
+    models = [...mem.models];
+    modelToIdx = new Map(mem.modelToIdx);
+  } else if (forceRescan) {
+    cacheStore = { version: 3, models: [], files: {} };
+    models = [];
+    modelToIdx = new Map();
+  } else {
+    try {
+      cacheStore = loadCacheStore(resolvedDataDir);
+      models = Array.isArray(cacheStore.models) ? [...cacheStore.models] : [];
+    } catch (err) {
+      console.error('[usage-heatmap] Failed to load SQLite cache, rebuilding:', err?.message || err);
+      const msg = String(err?.message || err);
+      if (/not a database|malformed|corrupt/i.test(msg)) {
+        removeCorruptCacheFiles(resolvedDataDir);
+      }
+      cacheStore = { version: 3, models: [], files: {} };
+      models = [];
+      effectiveForceRescan = true;
+    }
+    modelToIdx = new Map();
+    for (let i = 0; i < models.length; i += 1) {
+      modelToIdx.set(models[i], i);
+    }
+  }
+
+  return {
+    hit: null,
+    startedAt,
+    resolvedDataDir,
+    forceRescan: effectiveForceRescan,
+    antigravityDirs,
+    antigravityDir,
+    dirsKey,
+    coldCutoffMs,
+    mem,
+    oldFiles: cacheStore.files || {},
+    nextFiles: {},
+    conversations: {},
+    models,
+    initialModelCount: models.length,
+    modelToIdx,
+    upserts: [],
+    filesScanned: 0,
+    cacheHits: 0,
+    cacheMisses: 0,
+    totalEvents: 0,
+    storedRecords: 0,
+    cacheDirty: effectiveForceRescan,
+  };
+}
+
+function collectTranscriptTargets(antigravityDirs) {
+  const targets = [];
+  for (let dIdx = 0; dIdx < antigravityDirs.length; dIdx += 1) {
+    const dir = antigravityDirs[dIdx];
+    const brainDir = path.join(dir, 'brain');
+    let entries = [];
+    try {
+      entries = fs.readdirSync(brainDir, { withFileTypes: true });
+    } catch {
+      entries = [];
+    }
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (!entry.isDirectory()) continue;
+      targets.push({
+        dir,
+        convId: entry.name,
+        transcriptPath: path.join(brainDir, entry.name, '.system_generated', 'logs', 'transcript.jsonl'),
+      });
+    }
+  }
+  return targets;
+}
+
+function scanSingleTranscript(ctx, target) {
+  const { dir, convId, transcriptPath } = target;
+  let stat;
+  try {
+    stat = fs.statSync(transcriptPath);
+  } catch {
+    return;
+  }
+  if (!stat.isFile()) return;
+
+  ctx.filesScanned += 1;
+  const fileCacheKey = `${dir}::${convId}`;
+  const hasNewKey = Object.prototype.hasOwnProperty.call(ctx.oldFiles, fileCacheKey);
+  const legacyKey =
+    !hasNewKey &&
+    ctx.antigravityDirs.length === 1 &&
+    Object.prototype.hasOwnProperty.call(ctx.oldFiles, convId)
+      ? convId
+      : null;
+  const cached = hasNewKey ? ctx.oldFiles[fileCacheKey] : legacyKey ? ctx.oldFiles[legacyKey] : null;
+  let records;
+  let parsedBytes;
+  let compacted = false;
+
+  if (
+    !ctx.forceRescan &&
+    cached &&
+    cached.m === stat.mtimeMs &&
+    cached.s === stat.size &&
+    Array.isArray(cached.r)
+  ) {
+    ctx.cacheHits += 1;
+    records = cached.r;
+    parsedBytes = Number.isFinite(cached.b) ? cached.b : stat.size;
+    compacted = Boolean(cached.c);
+    let needsUpsert = Boolean(legacyKey);
+    if (!compacted && stat.mtimeMs < ctx.coldCutoffMs && records.length > 0 && allRecordsCold(records, ctx.coldCutoffMs)) {
+      records = compactRecords(records, ctx.coldCutoffMs);
+      compacted = true;
+      needsUpsert = true;
+    }
+    if (needsUpsert) {
+      ctx.cacheDirty = true;
+      ctx.upserts.push([
+        fileCacheKey,
+        { m: stat.mtimeMs, s: stat.size, b: parsedBytes, c: compacted, r: records },
+      ]);
+    }
+  } else if (
+    !ctx.forceRescan &&
+    cached &&
+    Array.isArray(cached.r) &&
+    Number.isFinite(cached.b) &&
+    cached.b > 0 &&
+    cached.b <= stat.size &&
+    stat.size > cached.s
+  ) {
+    // Incremental byte-offset tailing for growing transcript files
+    ctx.cacheMisses += 1;
+    const delta = parseTranscriptStream(
+      transcriptPath,
+      cached.b,
+      stat.size,
+      ctx.modelToIdx,
+      ctx.models
+    );
+    if (delta.error) {
+      const keepKey = legacyKey || fileCacheKey;
+      ctx.nextFiles[keepKey] = cached;
+      if (cached.r.length > 0) {
+        ctx.conversations[convId] = ctx.conversations[convId]
+          ? ctx.conversations[convId].concat(cached.r)
+          : cached.r;
+        ctx.totalEvents += countRecordSteps(cached.r);
+        ctx.storedRecords += cached.r.length;
+      }
+      return;
+    }
+    ctx.cacheDirty = true;
+    records = delta.records.length > 0 ? cached.r.concat(delta.records) : cached.r;
+    parsedBytes = delta.parsedBytes;
+    compacted = false;
+    ctx.upserts.push([
+      fileCacheKey,
+      { m: stat.mtimeMs, s: stat.size, b: parsedBytes, c: compacted, r: records },
+    ]);
+  } else {
+    ctx.cacheMisses += 1;
+    const full = parseTranscriptStream(transcriptPath, 0, stat.size, ctx.modelToIdx, ctx.models);
+    if (full.error) {
+      if (cached && Array.isArray(cached.r)) {
+        const keepKey = legacyKey || fileCacheKey;
+        ctx.nextFiles[keepKey] = cached;
+        if (cached.r.length > 0) {
+          ctx.conversations[convId] = ctx.conversations[convId]
+            ? ctx.conversations[convId].concat(cached.r)
+            : cached.r;
+          ctx.totalEvents += countRecordSteps(cached.r);
+          ctx.storedRecords += cached.r.length;
+        }
+      }
+      return;
+    }
+    ctx.cacheDirty = true;
+    records = full.records;
+    parsedBytes = full.parsedBytes;
+    if (stat.mtimeMs < ctx.coldCutoffMs && records.length > 0) {
+      records = compactRecords(records, ctx.coldCutoffMs);
+      compacted = allRecordsCold(records, ctx.coldCutoffMs);
+    }
+    ctx.upserts.push([
+      fileCacheKey,
+      { m: stat.mtimeMs, s: stat.size, b: parsedBytes, c: compacted, r: records },
+    ]);
+  }
+
+  ctx.nextFiles[fileCacheKey] = {
+    m: stat.mtimeMs,
+    s: stat.size,
+    b: parsedBytes,
+    c: compacted,
+    r: records,
+  };
+
+  if (records.length > 0) {
+    ctx.conversations[convId] = ctx.conversations[convId]
+      ? ctx.conversations[convId].concat(records)
+      : records;
+    ctx.totalEvents += countRecordSteps(records);
+    ctx.storedRecords += records.length;
+  }
+}
+
+function finalizeScan(ctx) {
+  const deletedKeys = [];
+  for (const oldKey of Object.keys(ctx.oldFiles)) {
+    if (!(oldKey in ctx.nextFiles)) {
+      deletedKeys.push(oldKey);
+    }
+  }
+  if (deletedKeys.length > 0) {
+    ctx.cacheDirty = true;
+  }
+
+  const newModels = [];
+  for (let i = ctx.initialModelCount; i < ctx.models.length; i += 1) {
+    newModels.push([i, ctx.models[i]]);
+  }
+
+  let commitOk = true;
+  let commitRemapped = false;
+  if (
+    ctx.forceRescan ||
+    ctx.upserts.length > 0 ||
+    deletedKeys.length > 0 ||
+    newModels.length > 0
+  ) {
+    try {
+      const res = commitCacheDelta(ctx.resolvedDataDir, {
+        replaceAll: ctx.forceRescan,
+        models: ctx.models,
+        newModels,
+        upserts: ctx.upserts,
+        deletes: deletedKeys,
+      });
+      commitRemapped = Boolean(res?.remapped);
+    } catch (err) {
+      commitOk = false;
+      console.error('[usage-heatmap] Failed to persist SQLite cache:', err?.message || err);
+    }
+  }
+
+  const nextCacheStore = { version: 3, models: ctx.models, files: ctx.nextFiles };
+
+  // Only re-query SQLite when db/wal signature changes or on forced rescan
+  const dbSig = ctx.antigravityDirs.map((d) => `${d}#${getDbSignature(d) ?? 'none'}`).join('||');
+  let metadata;
+  let dbAvailable;
+  let dbChanged = false;
+  if (!ctx.forceRescan && ctx.mem && ctx.mem.dirsKey === ctx.dirsKey && dbSig === ctx.mem.dbSig) {
+    metadata = ctx.mem.metadata;
+    dbAvailable = ctx.mem.dbAvailable;
+  } else {
+    metadata = {};
+    dbAvailable = false;
+    for (let dIdx = 0; dIdx < ctx.antigravityDirs.length; dIdx += 1) {
+      const dbRes = readConversationMetadata(ctx.antigravityDirs[dIdx]);
+      if (dbRes.dbAvailable) dbAvailable = true;
+      for (const [id, item] of Object.entries(dbRes.metadata)) {
+        const prev = metadata[id];
+        if (!prev) {
+          metadata[id] = item;
+        } else {
+          let lastModifiedAt = prev.lastModifiedAt || item.lastModifiedAt;
+          if (prev.lastModifiedAt && item.lastModifiedAt) {
+            lastModifiedAt =
+              Date.parse(item.lastModifiedAt) > Date.parse(prev.lastModifiedAt)
+                ? item.lastModifiedAt
+                : prev.lastModifiedAt;
+          }
+          metadata[id] = {
+            id,
+            title: prev.title || item.title,
+            parentId: prev.parentId || item.parentId,
+            projectId: prev.projectId || item.projectId,
+            lastModifiedAt,
+          };
+        }
+      }
+    }
+    dbChanged = true;
+  }
+
+  const conversationCount = new Set([
+    ...Object.keys(metadata),
+    ...Object.keys(ctx.conversations),
+  ]).size;
+  const needBump =
+    !ctx.mem || ctx.mem.dirsKey !== ctx.dirsKey || ctx.cacheDirty || dbChanged || ctx.forceRescan;
+  const version = needBump ? nextScanVersion++ : ctx.mem.version;
+
+  if (commitOk && !commitRemapped) {
+    memoryCache.set(ctx.resolvedDataDir, {
+      antigravityDir: ctx.antigravityDir,
+      antigravityDirs: ctx.antigravityDirs,
+      dirsKey: ctx.dirsKey,
+      cacheStore: nextCacheStore,
+      models: ctx.models,
+      modelToIdx: ctx.modelToIdx,
+      conversations: ctx.conversations,
+      metadata,
+      dbSig,
+      dbAvailable,
+      filesScanned: ctx.filesScanned,
+      totalEvents: ctx.totalEvents,
+      storedRecords: ctx.storedRecords,
+      conversationCount,
+      lastScanAt: Date.now(),
+      version,
+    });
+  } else {
+    memoryCache.delete(ctx.resolvedDataDir);
+  }
+
+  return {
+    antigravityDir: ctx.antigravityDir,
+    antigravityDirs: ctx.antigravityDirs,
+    version,
+    models: ctx.models,
+    conversations: ctx.conversations,
+    metadata,
+    scan: {
+      filesScanned: ctx.filesScanned,
+      cacheHits: ctx.cacheHits,
+      cacheMisses: ctx.cacheMisses,
+      totalEvents: ctx.totalEvents,
+      storedRecords: ctx.storedRecords,
+      cacheBackend: 'sqlite',
+      durationMs: Math.max(0, Date.now() - ctx.startedAt),
+      dbAvailable,
+      conversationCount,
+    },
+  };
+}
+
+export function scanUsageData(dataDir, options = {}) {
+  const ctx = initScanContext(dataDir, options);
+  if (ctx.hit) return ctx.hit;
+  const targets = collectTranscriptTargets(ctx.antigravityDirs);
+  for (let i = 0; i < targets.length; i += 1) {
+    scanSingleTranscript(ctx, targets[i]);
+  }
+  return finalizeScan(ctx);
+}
+
+export async function scanUsageDataAsync(dataDir, options = {}) {
+  const resolvedDataDir = path.resolve(dataDir);
+  const antigravityDirs = getAntigravityDataDirs(options);
+  const dirsKey = antigravityDirs.join('\0');
+  const forceRescan = Boolean(options.forceRescan);
+  const allowRecentCache = Boolean(options.allowRecentCache);
+
+  const mem = memoryCache.get(resolvedDataDir);
+  if (
+    !forceRescan &&
+    allowRecentCache &&
+    mem &&
+    mem.dirsKey === dirsKey &&
+    Date.now() - mem.lastScanAt < RECENT_CACHE_TTL_MS
+  ) {
+    return {
+      antigravityDir: antigravityDirs[0],
       antigravityDirs,
       version: mem.version,
       models: mem.models,
@@ -373,6 +975,8 @@ export function scanUsageData(dataDir, options = {}) {
         cacheHits: mem.filesScanned,
         cacheMisses: 0,
         totalEvents: mem.totalEvents,
+        storedRecords: mem.storedRecords,
+        cacheBackend: 'sqlite',
         durationMs: 0,
         dbAvailable: mem.dbAvailable,
         conversationCount: mem.conversationCount,
@@ -380,200 +984,40 @@ export function scanUsageData(dataDir, options = {}) {
     };
   }
 
-  let cacheV2;
-  let models;
-  let modelToIdx;
-  if (!forceRescan && mem && mem.dirsKey === dirsKey) {
-    cacheV2 = mem.cacheV2;
-    models = mem.models;
-    modelToIdx = mem.modelToIdx;
-  } else {
-    cacheV2 = forceRescan ? { version: 2, models: [], files: {} } : loadTranscriptCache(resolvedDataDir);
-    models = Array.isArray(cacheV2.models) ? [...cacheV2.models] : [];
-    modelToIdx = new Map();
-    for (let i = 0; i < models.length; i += 1) {
-      modelToIdx.set(models[i], i);
-    }
+  const coldKey = Number.isFinite(options.coldCutoffMs) ? String(options.coldCutoffMs) : 'default';
+  const flightKey = `${resolvedDataDir}\0${dirsKey}\0${forceRescan ? 1 : 0}\0${coldKey}`;
+  const existingFlight = inFlightScans.get(flightKey);
+  if (existingFlight) {
+    return existingFlight;
   }
 
-  const oldFiles = cacheV2.files || {};
-  const nextFiles = {};
-  const conversations = {};
-
-  let filesScanned = 0;
-  let cacheHits = 0;
-  let cacheMisses = 0;
-  let totalEvents = 0;
-  let cacheDirty = forceRescan;
-
-  for (let dIdx = 0; dIdx < antigravityDirs.length; dIdx += 1) {
-    const dir = antigravityDirs[dIdx];
-    const brainDir = path.join(dir, 'brain');
-    let entries = [];
-    try {
-      entries = fs.readdirSync(brainDir, { withFileTypes: true });
-    } catch {
-      entries = [];
-    }
-
-    for (let i = 0; i < entries.length; i += 1) {
-      const entry = entries[i];
-      if (!entry.isDirectory()) continue;
-      const convId = entry.name;
-      const transcriptPath = path.join(brainDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
-
-      let stat;
-      try {
-        stat = fs.statSync(transcriptPath);
-      } catch {
-        continue;
-      }
-      if (!stat.isFile()) continue;
-
-      filesScanned += 1;
-      const fileCacheKey = `${dir}::${convId}`;
-      const cached = oldFiles[fileCacheKey] || (antigravityDirs.length === 1 ? oldFiles[convId] : null);
-      let records;
-      let parsedBytes;
-
-      if (
-        !forceRescan &&
-        cached &&
-        cached.m === stat.mtimeMs &&
-        cached.s === stat.size &&
-        Array.isArray(cached.r)
-      ) {
-        cacheHits += 1;
-        records = cached.r;
-        parsedBytes = Number.isFinite(cached.b) ? cached.b : stat.size;
-      } else if (
-        !forceRescan &&
-        cached &&
-        Array.isArray(cached.r) &&
-        Number.isFinite(cached.b) &&
-        cached.b > 0 &&
-        cached.b <= stat.size &&
-        stat.size > cached.s
-      ) {
-        // Incremental byte-offset tailing for growing transcript files
-        cacheMisses += 1;
-        cacheDirty = true;
-        const delta = parseTranscriptDelta(transcriptPath, cached.b, stat.size, modelToIdx, models);
-        if (delta.records.length > 0) {
-          records = cached.r.concat(delta.records);
-        } else {
-          records = cached.r;
-        }
-        parsedBytes = delta.parsedBytes;
-      } else {
-        cacheMisses += 1;
-        cacheDirty = true;
-        const full = parseTranscriptFull(transcriptPath, modelToIdx, models);
-        records = full.records;
-        parsedBytes = full.parsedBytes;
-      }
-
-      nextFiles[fileCacheKey] = {
-        m: stat.mtimeMs,
-        s: stat.size,
-        b: parsedBytes,
-        r: records,
-      };
-
-      if (records.length > 0) {
-        conversations[convId] = conversations[convId]
-          ? conversations[convId].concat(records)
-          : records;
-        totalEvents += records.length;
-      }
-    }
-  }
-
-  const oldKeyCount = Object.keys(oldFiles).length;
-  const nextKeyCount = Object.keys(nextFiles).length;
-  if (oldKeyCount !== nextKeyCount) {
-    cacheDirty = true;
-  }
-
-  const nextCacheV2 = { version: 2, models, files: nextFiles };
-  if (cacheDirty) {
-    try {
-      saveTranscriptCache(resolvedDataDir, nextCacheV2);
-    } catch (err) {
-      console.error('[usage-heatmap] Failed to persist transcript cache:', err?.message || err);
-    }
-  }
-
-  // Only re-query SQLite when db/wal signature changes or on forced rescan
-  const dbSig = antigravityDirs.map((d) => `${d}#${getDbSignature(d) ?? 'none'}`).join('||');
-  let metadata;
-  let dbAvailable;
-  let dbChanged = false;
-  if (!forceRescan && mem && mem.dirsKey === dirsKey && dbSig === mem.dbSig) {
-    metadata = mem.metadata;
-    dbAvailable = mem.dbAvailable;
-  } else {
-    metadata = {};
-    dbAvailable = false;
-    for (let dIdx = 0; dIdx < antigravityDirs.length; dIdx += 1) {
-      const dbRes = readConversationMetadata(antigravityDirs[dIdx]);
-      if (dbRes.dbAvailable) dbAvailable = true;
-      for (const [id, item] of Object.entries(dbRes.metadata)) {
-        const prev = metadata[id];
-        if (!prev) {
-          metadata[id] = item;
-        } else {
-          metadata[id] = {
-            id,
-            title: prev.title || item.title,
-            parentId: prev.parentId || item.parentId,
-            projectId: prev.projectId || item.projectId,
-            lastModifiedAt: prev.lastModifiedAt || item.lastModifiedAt,
-          };
+  // Serialize distinct scans per dataDir so forceRescan and regular scans never race on SQLite/models
+  const prevQueue = dataDirQueues.get(resolvedDataDir) || Promise.resolve();
+  const task = prevQueue
+    .catch(() => {})
+    .then(async () => {
+      const ctx = initScanContext(dataDir, options);
+      if (ctx.hit) return ctx.hit;
+      const targets = collectTranscriptTargets(ctx.antigravityDirs);
+      let sliceStart = Date.now();
+      for (let i = 0; i < targets.length; i += 1) {
+        scanSingleTranscript(ctx, targets[i]);
+        if ((i + 1) % YIELD_EVERY_FILES === 0 || Date.now() - sliceStart >= YIELD_SLICE_MS) {
+          await new Promise((resolve) => setImmediate(resolve));
+          sliceStart = Date.now();
         }
       }
+      return finalizeScan(ctx);
+    });
+
+  dataDirQueues.set(resolvedDataDir, task);
+  inFlightScans.set(flightKey, task);
+  try {
+    return await task;
+  } finally {
+    inFlightScans.delete(flightKey);
+    if (dataDirQueues.get(resolvedDataDir) === task) {
+      dataDirQueues.delete(resolvedDataDir);
     }
-    dbChanged = true;
   }
-
-  const conversationCount = Object.keys(metadata).length || Object.keys(conversations).length;
-  const prevVersion = mem && mem.dirsKey === dirsKey ? mem.version : 0;
-  const version = prevVersion === 0 || cacheDirty || dbChanged || forceRescan ? prevVersion + 1 : prevVersion;
-
-  mem = {
-    antigravityDir,
-    antigravityDirs,
-    dirsKey,
-    cacheV2: nextCacheV2,
-    models,
-    modelToIdx,
-    conversations,
-    metadata,
-    dbSig,
-    dbAvailable,
-    filesScanned,
-    totalEvents,
-    conversationCount,
-    lastScanAt: Date.now(),
-    version,
-  };
-  memoryCache.set(resolvedDataDir, mem);
-
-  return {
-    antigravityDir,
-    antigravityDirs,
-    version,
-    models,
-    conversations,
-    metadata,
-    scan: {
-      filesScanned,
-      cacheHits,
-      cacheMisses,
-      totalEvents,
-      durationMs: Math.max(0, Date.now() - startedAt),
-      dbAvailable,
-      conversationCount,
-    },
-  };
 }

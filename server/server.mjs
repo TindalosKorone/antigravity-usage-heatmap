@@ -11,7 +11,7 @@ import {
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import { scanUsageData } from './parser.mjs';
+import { scanUsageDataAsync } from './parser.mjs';
 import {
   applyCalibration,
   buildDashboardPayload,
@@ -293,11 +293,11 @@ function formatDayDetailText(detail) {
   ].join('\n');
 }
 
-function handleGetUsage(rawArgs) {
+async function handleGetUsage(rawArgs) {
   const args = usageArgsSchema.parse(rawArgs || {});
   const settings = loadSettings(DATA_DIR);
   const allowRecentCache = Boolean(!args.forceRescan && args.model && args.model !== 'all');
-  const parsedData = scanUsageData(DATA_DIR, {
+  const parsedData = await scanUsageDataAsync(DATA_DIR, {
     forceRescan: args.forceRescan,
     allowRecentCache,
   });
@@ -312,10 +312,10 @@ function handleGetUsage(rawArgs) {
   };
 }
 
-function handleGetDayDetail(rawArgs) {
+async function handleGetDayDetail(rawArgs) {
   const args = dayDetailArgsSchema.parse(rawArgs || {});
   const settings = loadSettings(DATA_DIR);
-  const parsedData = scanUsageData(DATA_DIR, { allowRecentCache: true });
+  const parsedData = await scanUsageDataAsync(DATA_DIR, { allowRecentCache: true });
   const detail = buildDayDetail(parsedData, settings, {
     date: args.date,
     model: args.model,
@@ -327,10 +327,10 @@ function handleGetDayDetail(rawArgs) {
   };
 }
 
-function handleCalibration(rawArgs) {
+async function handleCalibration(rawArgs) {
   const args = calibrationArgsSchema.parse(rawArgs || {});
   const currentSettings = loadSettings(DATA_DIR);
-  const parsedData = scanUsageData(DATA_DIR, {
+  const parsedData = await scanUsageDataAsync(DATA_DIR, {
     forceRescan: args.forceRescan,
     allowRecentCache: !args.forceRescan,
   });
@@ -436,12 +436,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case 'open_usage_heatmap':
       case 'get_usage_summary':
       case 'app_refresh_usage':
-        return handleGetUsage(rawArgs);
+        return await handleGetUsage(rawArgs);
       case 'app_get_day_detail':
-        return handleGetDayDetail(rawArgs);
+        return await handleGetDayDetail(rawArgs);
       case 'calibrate_quota':
       case 'app_save_settings':
-        return handleCalibration(rawArgs);
+        return await handleCalibration(rawArgs);
       default:
         throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
     }
@@ -474,14 +474,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  // Non-blocking background pre-warm so the first UI open hits RAM cache
-  setTimeout(() => {
-    try {
-      scanUsageData(DATA_DIR);
-    } catch {
-      // Ignore startup pre-warm errors
-    }
-  }, 50).unref();
 }
 
 main().catch((err) => {

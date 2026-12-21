@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -199,4 +200,299 @@ export function saveTranscriptCache(dataDir, cache) {
     models: Array.isArray(cache.models) ? cache.models : [],
     files: cache.files || {},
   });
+}
+
+function openCacheDb(dataDir) {
+  ensureDir(dataDir);
+  const dbPath = path.join(dataDir, 'usage-cache.db');
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`
+      PRAGMA busy_timeout = 3000;
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      CREATE TABLE IF NOT EXISTS cache_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS models (
+        idx INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE
+      );
+      CREATE TABLE IF NOT EXISTS transcript_files (
+        file_key TEXT PRIMARY KEY,
+        mtime_ms REAL NOT NULL,
+        size INTEGER NOT NULL,
+        parsed_bytes INTEGER NOT NULL,
+        compacted INTEGER NOT NULL DEFAULT 0,
+        records_json TEXT NOT NULL
+      );
+    `);
+    return db;
+  } catch (err) {
+    try {
+      db.close();
+    } catch {
+      // Ignore close error
+    }
+    throw err;
+  }
+}
+
+function buildDedupeModelMap(rawModels) {
+  const deduped = [];
+  const nameToIdx = new Map();
+  const remap = [];
+  let remapped = false;
+  for (let i = 0; i < rawModels.length; i += 1) {
+    const name = typeof rawModels[i] === 'string' && rawModels[i].trim() ? rawModels[i].trim() : 'legacy';
+    let targetIdx = nameToIdx.get(name);
+    if (targetIdx === undefined) {
+      targetIdx = deduped.length;
+      deduped.push(name);
+      nameToIdx.set(name, targetIdx);
+    }
+    remap[i] = targetIdx;
+    if (targetIdx !== i) remapped = true;
+  }
+  return { models: deduped, remap, remapped };
+}
+
+function remapRecords(records, remap) {
+  const out = new Array(records.length);
+  for (let i = 0; i < records.length; i += 1) {
+    const r = records[i];
+    const oldIdx = r[1];
+    const newIdx = Number.isInteger(oldIdx) && remap[oldIdx] !== undefined ? remap[oldIdx] : oldIdx;
+    if (newIdx === oldIdx) {
+      out[i] = r;
+    } else if (r.length >= 6) {
+      out[i] = [r[0], newIdx, r[2], r[3], r[4], r[5]];
+    } else {
+      out[i] = [r[0], newIdx, r[2], r[3], r[4]];
+    }
+  }
+  return out;
+}
+
+export function loadCacheStore(dataDir) {
+  const db = openCacheDb(dataDir);
+  try {
+    const modelRows = db.prepare('SELECT idx, name FROM models ORDER BY idx ASC').all();
+    const models = [];
+    for (let i = 0; i < modelRows.length; i += 1) {
+      const row = modelRows[i];
+      if (!Number.isInteger(row.idx) || row.idx < 0) continue;
+      models[row.idx] = typeof row.name === 'string' && row.name ? row.name : 'legacy';
+    }
+    const cleanModels = Array.from(
+      { length: models.length },
+      (_, i) => (typeof models[i] === 'string' && models[i] ? models[i] : 'legacy')
+    );
+
+    const fileRows = db
+      .prepare('SELECT file_key, mtime_ms, size, parsed_bytes, compacted, records_json FROM transcript_files')
+      .all();
+    const files = {};
+    for (let i = 0; i < fileRows.length; i += 1) {
+      const row = fileRows[i];
+      let records;
+      try {
+        records = JSON.parse(row.records_json);
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(records)) continue;
+      files[row.file_key] = {
+        m: row.mtime_ms,
+        s: row.size,
+        b: row.parsed_bytes,
+        c: Boolean(row.compacted),
+        r: records,
+      };
+    }
+
+    if (fileRows.length === 0) {
+      const migratedRow = db
+        .prepare("SELECT value FROM cache_meta WHERE key = 'migrated_v2'")
+        .get();
+      if (!migratedRow || migratedRow.value !== '1') {
+        const legacyPath = path.join(dataDir, 'transcript-cache.json');
+        const legacy = safeReadJson(legacyPath);
+        if (
+          legacy &&
+          typeof legacy === 'object' &&
+          legacy.version === 2 &&
+          Array.isArray(legacy.models) &&
+          legacy.files &&
+          typeof legacy.files === 'object'
+        ) {
+          const { models: migratedModels, remap, remapped } = buildDedupeModelMap(legacy.models);
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            db.exec('DELETE FROM models;');
+            const insModel = db.prepare('INSERT INTO models (idx, name) VALUES (?, ?)');
+            for (let i = 0; i < migratedModels.length; i += 1) {
+              insModel.run(i, migratedModels[i]);
+            }
+            const insFile = db.prepare(
+              'INSERT OR REPLACE INTO transcript_files (file_key, mtime_ms, size, parsed_bytes, compacted, records_json) VALUES (?, ?, ?, ?, ?, ?)'
+            );
+            const migratedFiles = {};
+            for (const [key, entry] of Object.entries(legacy.files)) {
+              if (!entry || typeof entry !== 'object' || !Array.isArray(entry.r)) continue;
+              const mtimeMs = Number.isFinite(entry.m) ? entry.m : 0;
+              const size = Number.isFinite(entry.s) ? entry.s : 0;
+              const parsedBytes = Number.isFinite(entry.b) ? entry.b : size;
+              const recs = remapped ? remapRecords(entry.r, remap) : entry.r;
+              insFile.run(key, mtimeMs, size, parsedBytes, 0, JSON.stringify(recs));
+              migratedFiles[key] = { m: mtimeMs, s: size, b: parsedBytes, c: false, r: recs };
+            }
+            db.prepare("INSERT OR REPLACE INTO cache_meta (key, value) VALUES ('migrated_v2', '1')").run();
+            db.exec('COMMIT');
+            return { version: 3, models: migratedModels, files: migratedFiles };
+          } catch (err) {
+            try {
+              db.exec('ROLLBACK');
+            } catch {
+              // Ignore rollback failure
+            }
+            throw err;
+          }
+        }
+      }
+    }
+
+    return { version: 3, models: cleanModels, files };
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // Ignore close error
+    }
+  }
+}
+
+export function commitCacheDelta(dataDir, delta) {
+  if (!delta || typeof delta !== 'object') return { models: [], remapped: false };
+  const replaceAll = Boolean(delta.replaceAll);
+  const callerModels = Array.isArray(delta.models) ? delta.models : [];
+  const newModels = Array.isArray(delta.newModels) ? delta.newModels : [];
+  const upserts = Array.isArray(delta.upserts) ? delta.upserts : [];
+  const deletes = Array.isArray(delta.deletes) ? delta.deletes : [];
+
+  if (!replaceAll && callerModels.length === 0 && newModels.length === 0 && upserts.length === 0 && deletes.length === 0) {
+    return { models: [], remapped: false };
+  }
+
+  const db = openCacheDb(dataDir);
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      let dbModels = [];
+      let remapped = false;
+      let callerIdxToDbIdx = [];
+
+      if (replaceAll) {
+        db.exec('DELETE FROM transcript_files; DELETE FROM models;');
+        const dedup = buildDedupeModelMap(callerModels);
+        dbModels = dedup.models;
+        callerIdxToDbIdx = dedup.remap;
+        remapped = dedup.remapped;
+        const insModel = db.prepare('INSERT INTO models (idx, name) VALUES (?, ?)');
+        for (let i = 0; i < dbModels.length; i += 1) {
+          insModel.run(i, dbModels[i]);
+        }
+        db.prepare("INSERT OR REPLACE INTO cache_meta (key, value) VALUES ('migrated_v2', '1')").run();
+      } else {
+        const rows = db.prepare('SELECT idx, name FROM models ORDER BY idx ASC').all();
+        const dbNameToIdx = new Map();
+        let nextIdx = 0;
+        for (let i = 0; i < rows.length; i += 1) {
+          const r = rows[i];
+          if (!Number.isInteger(r.idx) || r.idx < 0) continue;
+          const name = typeof r.name === 'string' && r.name ? r.name : 'legacy';
+          dbModels[r.idx] = name;
+          if (!dbNameToIdx.has(name)) dbNameToIdx.set(name, r.idx);
+          if (r.idx >= nextIdx) nextIdx = r.idx + 1;
+        }
+        dbModels = Array.from(
+          { length: dbModels.length },
+          (_, i) => (typeof dbModels[i] === 'string' && dbModels[i] ? dbModels[i] : 'legacy')
+        );
+
+        const insModel = db.prepare('INSERT OR IGNORE INTO models (idx, name) VALUES (?, ?)');
+        const ensureModel = (rawName) => {
+          const name = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : 'legacy';
+          let dbIdx = dbNameToIdx.get(name);
+          if (dbIdx === undefined) {
+            dbIdx = nextIdx;
+            nextIdx += 1;
+            insModel.run(dbIdx, name);
+            dbNameToIdx.set(name, dbIdx);
+            dbModels[dbIdx] = name;
+          }
+          return dbIdx;
+        };
+
+        for (let i = 0; i < callerModels.length; i += 1) {
+          const dbIdx = ensureModel(callerModels[i]);
+          callerIdxToDbIdx[i] = dbIdx;
+          if (dbIdx !== i) remapped = true;
+        }
+        for (let i = 0; i < newModels.length; i += 1) {
+          const [cIdx, name] = newModels[i];
+          const dbIdx = ensureModel(name);
+          if (Number.isInteger(cIdx) && cIdx >= 0) {
+            callerIdxToDbIdx[cIdx] = dbIdx;
+            if (dbIdx !== cIdx) remapped = true;
+          }
+        }
+      }
+
+      if (upserts.length > 0) {
+        const insFile = db.prepare(
+          'INSERT OR REPLACE INTO transcript_files (file_key, mtime_ms, size, parsed_bytes, compacted, records_json) VALUES (?, ?, ?, ?, ?, ?)'
+        );
+        for (let i = 0; i < upserts.length; i += 1) {
+          const [fileKey, entry] = upserts[i];
+          const recs = remapped ? remapRecords(entry.r, callerIdxToDbIdx) : entry.r;
+          insFile.run(
+            fileKey,
+            entry.m,
+            entry.s,
+            entry.b,
+            entry.c ? 1 : 0,
+            JSON.stringify(recs)
+          );
+        }
+        if (!replaceAll) {
+          db.prepare("INSERT OR REPLACE INTO cache_meta (key, value) VALUES ('migrated_v2', '1')").run();
+        }
+      }
+
+      if (!replaceAll && deletes.length > 0) {
+        const delFile = db.prepare('DELETE FROM transcript_files WHERE file_key = ?');
+        for (let i = 0; i < deletes.length; i += 1) {
+          delFile.run(deletes[i]);
+        }
+      }
+
+      db.exec('COMMIT');
+      return { models: dbModels, remapped };
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback failure
+      }
+      throw err;
+    }
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // Ignore close error
+    }
+  }
 }

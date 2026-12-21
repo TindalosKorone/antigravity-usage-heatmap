@@ -224,7 +224,7 @@ export function formatModelLabel(modelId) {
   else if (raw === 'legacy') label = 'Legacy (旧版)';
   else {
     label = raw
-      .replace(/(?<=-)(\d+)-(\d+)(?=-|$)/g, '$1.$2')
+      .replace(/(?<=-)([1-9]\d?)-(\d)(?=-|$)(?!-\d{2}(?=-|$))/g, '$1.$2')
       .split('-')
       .map((part) => {
         const lower = part.toLowerCase();
@@ -323,12 +323,14 @@ function getFlattenedEvents(parsedData, settings) {
       const inputTokens = rec[2] || 0;
       const cacheReadTokens = rec[3] || 0;
       const outputTokens = rec[4] || 0;
+      const steps = rec[5] > 0 ? rec[5] : 1;
       const qu = computeQu(inputTokens, cacheReadTokens, outputTokens, mm.weight);
       events.push({
         tsMs,
         model,
         family: mm.family,
         weight: mm.weight,
+        steps,
         inputTokens,
         cacheReadTokens,
         outputTokens,
@@ -513,7 +515,7 @@ function buildConversationList(events, metadata, fiveHourLimitQu, weeklyLimitQu,
       };
       byRoot.set(ev.rootId, entry);
     }
-    entry.steps += 1;
+    entry.steps += ev.steps;
     entry.qu += ev.qu;
     entry.totalTokens += ev.totalTokens;
     if (ev.tsMs > entry.lastTsMs) entry.lastTsMs = ev.tsMs;
@@ -564,7 +566,7 @@ function buildModelBreakdown(events, totalQu, weeklyLimitQu) {
       };
       byModel.set(ev.model, m);
     }
-    m.steps += 1;
+    m.steps += ev.steps;
     m.inputTokens += ev.inputTokens;
     m.cacheReadTokens += ev.cacheReadTokens;
     m.outputTokens += ev.outputTokens;
@@ -680,9 +682,11 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
   // Available models from all events
   const modelSummaryMap = new Map();
   let allTotalQu = 0;
+  let allTotalSteps = 0;
   for (let i = 0; i < allEvents.length; i += 1) {
     const ev = allEvents[i];
     allTotalQu += ev.qu;
+    allTotalSteps += ev.steps;
     let entry = modelSummaryMap.get(ev.model);
     if (!entry) {
       entry = {
@@ -695,7 +699,7 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
       };
       modelSummaryMap.set(ev.model, entry);
     }
-    entry.steps += 1;
+    entry.steps += ev.steps;
     entry.qu += ev.qu;
   }
   const modelListSorted = [...modelSummaryMap.values()]
@@ -708,7 +712,7 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
       label: '全部模型',
       family: 'all',
       weight: 1,
-      steps: allEvents.length,
+      steps: allTotalSteps,
       qu: round(allTotalQu, 3),
     },
     ...modelListSorted,
@@ -802,7 +806,7 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
 
   for (let i = 0; i < events.length; i += 1) {
     const ev = events[i];
-    totalSteps += 1;
+    totalSteps += ev.steps;
     totalInput += ev.inputTokens;
     totalCache += ev.cacheReadTokens;
     totalOutput += ev.outputTokens;
@@ -816,20 +820,20 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
     if (ev.tsMs >= fiveHourStartMs && ev.tsMs <= fiveHourEndMs) {
       if (fhEarliestTs === null) fhEarliestTs = ev.tsMs;
       fhQu += ev.qu;
-      fhSteps += 1;
+      fhSteps += ev.steps;
       fhInput += ev.inputTokens;
       fhCache += ev.cacheReadTokens;
       fhOutput += ev.outputTokens;
       const bIdx = Math.min(bucketCount - 1, Math.max(0, Math.floor((ev.tsMs - fiveHourStartMs) / bucketMs)));
       buckets[bIdx].qu += ev.qu;
-      buckets[bIdx].steps += 1;
+      buckets[bIdx].steps += ev.steps;
     }
 
     // Weekly window
     if (ev.tsMs >= weeklyStartMs && ev.tsMs <= weeklyEndMs) {
       if (wkEarliestTs === null) wkEarliestTs = ev.tsMs;
       wkQu += ev.qu;
-      wkSteps += 1;
+      wkSteps += ev.steps;
       wkInput += ev.inputTokens;
       wkCache += ev.cacheReadTokens;
       wkOutput += ev.outputTokens;
@@ -851,7 +855,7 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
       };
       dayMap.set(lp.date, day);
     }
-    day.steps += 1;
+    day.steps += ev.steps;
     day.inputTokens += ev.inputTokens;
     day.cacheReadTokens += ev.cacheReadTokens;
     day.outputTokens += ev.outputTokens;
@@ -861,7 +865,7 @@ export function buildDashboardPayload(parsedData, settings, options = {}) {
     const ds = dailySeriesMap.get(lp.date);
     if (ds) {
       ds.qu += ev.qu;
-      ds.steps += 1;
+      ds.steps += ev.steps;
     }
   }
 
@@ -1132,14 +1136,14 @@ export function buildDayDetail(parsedData, settings, options = {}) {
       if (sum > peak5hQuForDay) peak5hQuForDay = sum;
       dayEvents.push(ev);
       qu += ev.qu;
-      steps += 1;
+      steps += ev.steps;
       inputTokens += ev.inputTokens;
       cacheReadTokens += ev.cacheReadTokens;
       outputTokens += ev.outputTokens;
       const lp = getLocalPartsCtx(ev.tsMs, tzCtx);
       const h = hours[lp.hour];
       h.qu += ev.qu;
-      h.steps += 1;
+      h.steps += ev.steps;
       h.totalTokens += ev.totalTokens;
     }
   }

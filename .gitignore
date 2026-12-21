@@ -4,6 +4,7 @@ ui/dist/
 data/
 settings.json
 transcript-cache.json
+usage-cache.db*
 *.tmp
 .env
 .env.*

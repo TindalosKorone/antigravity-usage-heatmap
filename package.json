@@ -18,8 +18,9 @@
     "start": "node server/server.mjs",
     "build": "npm --prefix ui run build",
     "test": "node --test test/usage-heatmap.test.mjs",
+    "test:scale": "node test/scale-check.mjs",
     "check:privacy": "node test/privacy-check.mjs",
-    "ci": "npm run build && npm test && npm run check:privacy"
+    "ci": "npm run build && npm test && npm run test:scale && npm run check:privacy"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",

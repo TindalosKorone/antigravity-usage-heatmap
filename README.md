@@ -11,7 +11,7 @@ A local, read-only Antigravity MCP App plugin that tracks 5-hour rolling and wee
 
 - **5h & Weekly Quota Tracking**：按加权配额单位（`QU`）估算 5 小时滚动窗口与周订阅消耗，支持套餐预设与一键校准。
 - **GitHub-style Heatmap**：按本地时区精确分桶，支持周额度 % / 5h 额度 % / QU / Tokens / 步数切换、近一年 / 近 90 天与单日 24 小时明细下钻。
-- **Fast Incremental Scanner**：字节级行头快筛 + 偏移量增量读取 + `v2` 模型字典缓存，只读访问 `conversation_summaries.db`。
+- **Fast Incremental Scanner**：`512 KiB` 分块流式扫描 + 字节偏移增量读取 + `node:sqlite` WAL 增量缓存（`usage-cache.db`，自动迁移旧版 `transcript-cache.json`）+ 8 天外冷数据 5 分钟桶降维，按需异步分片扫描不阻塞 MCP 握手，只读访问 `conversation_summaries.db`。
 - **Local & Private**：纯 stdio MCP Server，无网络请求、无端口监听、不读写宿主全局配置。
 
 ## Quick Install
@@ -36,7 +36,7 @@ npm run build
 
 ### `agy` CLI 兼容说明
 
-- **自动识别数据目录**：优先读取 `ANTIGRAVITY_DATA_DIR`（支持多路径分隔符），未设置时自动探测 `ANTIGRAVITY_APP_DATA_DIR`、`~/.gemini/antigravity-cli` 与 `~/.gemini/antigravity`；若同时存在桌面端与 `agy` CLI 目录会自动合并统计。
+- **自动识别数据目录**：优先读取 `ANTIGRAVITY_DATA_DIR`（支持多路径分隔符），未设置时自动探测 `ANTIGRAVITY_APP_DATA_DIR`、`~/.gemini/antigravity-cli`、`~/.gemini/antigravity` 与 `~/.gemini/antigravity-ide`；若同时存在多个目录会自动合并统计。
 - **Web UI**：通过 `agy --hub` 或 Antigravity 桌面端可打开完整交互式热力图面板。
 - **插件校验**：可运行 `agy plugin validate ~/.gemini/config/plugins/usage-heatmap --strict` 验证清单与配置。
 

@@ -7,7 +7,12 @@ import vm from 'node:vm';
 import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { getAntigravityDataDirs, scanUsageData } from '../server/parser.mjs';
+import {
+  compactRecords,
+  getAntigravityDataDirs,
+  scanUsageData,
+  scanUsageDataAsync,
+} from '../server/parser.mjs';
 import {
   PLAN_PRESETS,
   applyCalibration,
@@ -18,7 +23,12 @@ import {
   formatModelLabel,
   getLocalParts,
 } from '../server/quota.mjs';
-import { normalizeSettings } from '../server/store.mjs';
+import {
+  commitCacheDelta,
+  loadCacheStore,
+  normalizeSettings,
+  saveTranscriptCache,
+} from '../server/store.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -419,4 +429,398 @@ test('agy model family classification and label formatting', () => {
   assert.equal(classifyModelFamily('gemini-pro-orchestrator-neon'), 'neon');
   assert.equal(classifyModelFamily('gemini-4-hydrogen-tiered-high'), 'hydrogen');
   assert.equal(formatModelLabel('gemini-4-neon-xhigh'), 'Gemini 4 Neon XHigh');
+});
+
+test('streaming chunked scanner handles >1 MiB files, chunk boundaries, and >4 MiB lines', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uh-test-stream-'));
+  try {
+    const { agDir, dataDir, logPath } = writeSyntheticFixture(tmp);
+    const padGeneric = JSON.stringify({
+      step_index: 1,
+      type: 'GENERIC',
+      created_at: '2026-12-20T08:00:00Z',
+      content: 'x'.repeat(200_000),
+    });
+    const ev1 = JSON.stringify({
+      step_index: 2,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-20T08:10:00Z',
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 100_000,
+      cache_read_tokens: 50_000,
+      output_tokens: 10_000,
+    });
+    const oversizedHeader = {
+      step_index: 3,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-20T08:20:00Z',
+      model: 'gemini-4-carbon-high',
+      input_tokens: 250_000,
+      cache_read_tokens: 25_000,
+      output_tokens: 5_000,
+      content: 'y'.repeat(4_300_000),
+    };
+    const evOversized = JSON.stringify(oversizedHeader);
+    const partial = JSON.stringify({
+      step_index: 4,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-20T08:30:00Z',
+      model: 'gemini-4-hydrogen-high',
+      input_tokens: 50_000,
+      cache_read_tokens: 0,
+      output_tokens: 1_000,
+    });
+    const split = Math.floor(partial.length / 2);
+
+    const content = [padGeneric, padGeneric, padGeneric, ev1, padGeneric, evOversized, partial.slice(0, split)].join('\n');
+    fs.writeFileSync(logPath, content, 'utf8');
+
+    const s1 = scanUsageData(dataDir, { antigravityDir: agDir });
+    assert.equal(s1.scan.totalEvents, 2);
+    assert.equal(s1.scan.cacheBackend, 'sqlite');
+
+    fs.appendFileSync(logPath, `${partial.slice(split)}\n`, 'utf8');
+    const s2 = scanUsageData(dataDir, { antigravityDir: agDir });
+    assert.equal(s2.scan.totalEvents, 3);
+
+    const dash = buildDashboardPayload(s2, normalizeSettings({ timezone: 'Asia/Shanghai' }), {
+      nowMs: Date.parse('2026-12-20T12:00:00Z'),
+    });
+    assert.equal(dash.totals.steps, 3);
+    assert.equal(dash.totals.inputTokens, 400_000);
+    assert.equal(dash.totals.outputTokens, 16_000);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('SQLite cache migrates legacy transcript-cache.json and persists deltas/deletions', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uh-test-sqlite-'));
+  try {
+    const { agDir, dataDir, logPath, lines } = writeSyntheticFixture(tmp);
+    const fullText = `${lines.slice(0, 4).join('\n')}\n`;
+    fs.writeFileSync(logPath, fullText, 'utf8');
+    const stat = fs.statSync(logPath);
+
+    saveTranscriptCache(dataDir, {
+      models: ['gemini-4-neon-xhigh', 'checkpoint', 'legacy'],
+      files: {
+        [`${path.resolve(agDir)}::conv-1`]: {
+          m: stat.mtimeMs,
+          s: stat.size,
+          b: stat.size,
+          r: [
+            [Date.parse('2026-12-20T09:05:00Z'), 0, 1_000_000, 500_000, 100_000],
+            [Date.parse('2026-12-20T10:00:00Z'), 1, 100_000, 0, 20_000],
+            [Date.parse('2026-12-15T12:00:00Z'), 2, 500_000, 200_000, 50_000],
+          ],
+        },
+      },
+    });
+
+    const migrated = scanUsageData(dataDir, { antigravityDir: agDir });
+    assert.equal(migrated.scan.cacheHits, 1);
+    assert.equal(migrated.scan.cacheMisses, 0);
+    assert.equal(migrated.scan.totalEvents, 3);
+    assert.ok(fs.existsSync(path.join(dataDir, 'usage-cache.db')));
+
+    const db = new DatabaseSync(path.join(dataDir, 'usage-cache.db'), { readOnly: true });
+    assert.equal(db.prepare('SELECT COUNT(*) as n FROM transcript_files').get().n, 1);
+    db.close();
+
+    // Remove transcript file and ensure SQLite removes stale row
+    fs.rmSync(logPath);
+    const afterDel = scanUsageData(dataDir, { antigravityDir: agDir });
+    assert.equal(afterDel.scan.filesScanned, 0);
+    assert.equal(afterDel.scan.totalEvents, 0);
+
+    const db2 = new DatabaseSync(path.join(dataDir, 'usage-cache.db'), { readOnly: true });
+    assert.equal(db2.prepare('SELECT COUNT(*) as n FROM transcript_files').get().n, 0);
+    db2.close();
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('hot/cold 5-minute compaction preserves exact steps, tokens, QU, and UTC+05:45 buckets', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uh-test-compact-'));
+  try {
+    const { agDir, dataDir, logPath } = writeSyntheticFixture(tmp);
+    const base = Date.parse('2026-12-01T18:15:10Z'); // 2026-12-02 00:00:10 in Asia/Kathmandu (+05:45)
+    const oldEvents = [
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: new Date(base).toISOString(), model: 'gemini-4-neon-xhigh', input_tokens: 100_000, cache_read_tokens: 20_000, output_tokens: 10_000 },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: new Date(base + 30_000).toISOString(), model: 'gemini-4-neon-xhigh', input_tokens: 200_000, cache_read_tokens: 30_000, output_tokens: 15_000 },
+      { step_index: 3, type: 'PLANNER_RESPONSE', created_at: new Date(base + 60_000).toISOString(), model: 'gemini-4-neon-xhigh', input_tokens: 50_000, cache_read_tokens: 10_000, output_tokens: 5_000 },
+      { step_index: 4, type: 'PLANNER_RESPONSE', created_at: new Date(base + 300_000).toISOString(), model: 'gemini-4-carbon-high', input_tokens: 40_000, cache_read_tokens: 0, output_tokens: 4_000 },
+    ];
+    fs.writeFileSync(logPath, `${oldEvents.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+    const oldTime = new Date('2026-12-01T19:00:00Z');
+    fs.utimesSync(logPath, oldTime, oldTime);
+
+    const coldCutoffMs = Date.parse('2026-12-13T00:00:00Z');
+    const compacted = scanUsageData(dataDir, { antigravityDir: agDir, coldCutoffMs });
+    assert.equal(compacted.scan.totalEvents, 4);
+    assert.equal(compacted.scan.storedRecords, 2);
+
+    const dash = buildDashboardPayload(compacted, normalizeSettings({ timezone: 'Asia/Kathmandu' }), {
+      nowMs: Date.parse('2026-12-21T00:00:00Z'),
+    });
+    assert.equal(dash.totals.steps, 4);
+    assert.equal(dash.totals.inputTokens, 390_000);
+    assert.equal(dash.totals.cacheReadTokens, 60_000);
+    assert.equal(dash.totals.outputTokens, 34_000);
+    assert.equal(dash.availableModels[0].steps, 4);
+    assert.equal(dash.topConversations.allTime[0].steps, 4);
+
+    const dayDetail = buildDayDetail(compacted, normalizeSettings({ timezone: 'Asia/Kathmandu' }), {
+      date: '2026-12-02',
+      timezone: 'Asia/Kathmandu',
+    });
+    assert.equal(dayDetail.totals.steps, 4);
+    assert.equal(dayDetail.hours[0].steps, 4);
+
+    // Ensure subsequent delta append works cleanly on top of compacted row
+    const extra = JSON.stringify({
+      step_index: 5,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-20T12:00:00Z',
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 10_000,
+      cache_read_tokens: 0,
+      output_tokens: 1_000,
+    });
+    fs.appendFileSync(logPath, `${extra}\n`, 'utf8');
+    const afterAppend = scanUsageData(dataDir, { antigravityDir: agDir, coldCutoffMs });
+    assert.equal(afterAppend.scan.totalEvents, 5);
+    assert.equal(afterAppend.scan.storedRecords, 3);
+
+    // Direct helper idempotency check
+    const raw = compacted.conversations['conv-1'];
+    const reCompacted = compactRecords(raw, coldCutoffMs);
+    assert.deepEqual(reCompacted, raw);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('scanUsageDataAsync coalesces concurrent calls and matches sync scan', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uh-test-async-'));
+  try {
+    const { agDir, dataDir, logPath, lines } = writeSyntheticFixture(tmp);
+    fs.writeFileSync(logPath, `${lines.slice(0, 4).join('\n')}\n`, 'utf8');
+
+    const [a, b] = await Promise.all([
+      scanUsageDataAsync(dataDir, { antigravityDir: agDir, forceRescan: true }),
+      scanUsageDataAsync(dataDir, { antigravityDir: agDir, forceRescan: true }),
+    ]);
+    assert.equal(a.scan.totalEvents, 3);
+    assert.equal(b.scan.totalEvents, 3);
+    assert.equal(a.version, b.version);
+
+    const sync = scanUsageData(dataDir, { antigravityDir: agDir });
+    assert.equal(sync.scan.totalEvents, a.scan.totalEvents);
+    assert.equal(sync.scan.cacheHits, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('review regressions: EOF safety, 640B boundary, CRLF chunk split, bare v2 migration, model remap, symlink dedupe, corrupt DB, sparse models, dates, and cold flag', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uh-test-reg-'));
+  try {
+    // 1) C1: partial EOF line with full header metadata + incomplete content must NOT double-count
+    {
+      const { agDir, dataDir, logPath } = writeSyntheticFixture(path.join(tmp, 'c1'));
+      const fullLine = JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-20T09:05:00Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 100_000,
+        cache_read_tokens: 10_000,
+        output_tokens: 5_000,
+        content: 'const x = { a: 1 }',
+      });
+      const cutAtBrace = fullLine.indexOf('}') + 1; // Embedded '}' inside content!
+      fs.writeFileSync(logPath, fullLine.slice(0, cutAtBrace), 'utf8');
+      const sPartial = scanUsageData(dataDir, { antigravityDir: agDir });
+      assert.equal(sPartial.scan.totalEvents, 0, 'partial EOF with embedded } must not emit');
+
+      fs.appendFileSync(logPath, `${fullLine.slice(cutAtBrace)}\n`, 'utf8');
+      const sComplete = scanUsageData(dataDir, { antigravityDir: agDir });
+      assert.equal(sComplete.scan.totalEvents, 1, 'completed line must be counted exactly once');
+      assert.equal(sComplete.conversations['conv-1'][0][4], 5_000);
+
+      // 1-2 byte partial EOF ("{") must not be skipped
+      const second = JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-20T09:06:00Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 20_000,
+        cache_read_tokens: 0,
+        output_tokens: 2_000,
+      });
+      fs.appendFileSync(logPath, second.slice(0, 2), 'utf8');
+      scanUsageData(dataDir, { antigravityDir: agDir });
+      fs.appendFileSync(logPath, `${second.slice(2)}\n`, 'utf8');
+      const sAfter2B = scanUsageData(dataDir, { antigravityDir: agDir });
+      assert.equal(sAfter2B.scan.totalEvents, 2, '2-byte partial EOF must not lose next line');
+    }
+
+    // 2) H2: output_tokens straddling 640B boundary + CRLF split across 512 KiB chunk boundary
+    {
+      const { agDir, dataDir, logPath } = writeSyntheticFixture(path.join(tmp, 'h2'));
+      const prefix = `{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-20T09:00:00Z","meta":"`;
+      const tail = `","model":"gemini-4-carbon-high","input_tokens":123456,"cache_read_tokens":65432,"output_tokens":987654,"content":"ok"}\n`;
+      // Position "output_tokens":987 so it straddles byte 640
+      const targetOutStart = 640 - '"output_tokens":987'.length;
+      const beforeOut = `${prefix}","model":"gemini-4-carbon-high","input_tokens":123456,"cache_read_tokens":65432,`;
+      const padLen = Math.max(0, targetOutStart - beforeOut.length);
+      const boundaryLine = `${prefix}${'a'.repeat(padLen)}${tail}`;
+
+      // Pad so next line ends with \r right at byte 512*1024 - 1 and \n at 512*1024
+      const chunkBoundary = 512 * 1024;
+      const crlfLineBase = '{"step_index":0,"type":"GENERIC","created_at":"2026-12-20T08:00:00Z","content":"';
+      const pad2 = chunkBoundary - 1 - crlfLineBase.length - 2; // '"}' = 2 bytes before \r
+      const crlfFirst = `${crlfLineBase}${'z'.repeat(pad2)}"}\r\n`;
+      const afterCrlf = JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-20T09:05:00Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 10_000,
+        cache_read_tokens: 0,
+        output_tokens: 1_000,
+      }) + '\n';
+      fs.writeFileSync(logPath, crlfFirst + boundaryLine + afterCrlf, 'utf8');
+
+      const res = scanUsageData(dataDir, { antigravityDir: agDir });
+      assert.equal(res.scan.totalEvents, 2);
+      assert.equal(res.conversations['conv-1'][0][4], 987654, 'must not truncate output_tokens at 640B');
+      assert.equal(res.conversations['conv-1'][0][3], 65432, 'must preserve cache_read_tokens');
+      assert.equal(res.models[res.conversations['conv-1'][0][1]], 'gemini-4-carbon-high');
+    }
+
+    // 3) H1: bare convId legacy v2 transcript-cache.json migration keeps rows in SQLite after reload
+    {
+      const { agDir, dataDir, logPath, lines } = writeSyntheticFixture(path.join(tmp, 'h1'));
+      fs.writeFileSync(logPath, `${lines.slice(0, 4).join('\n')}\n`, 'utf8');
+      const stat = fs.statSync(logPath);
+      saveTranscriptCache(dataDir, {
+        models: ['gemini-4-neon-xhigh', 'checkpoint', 'legacy'],
+        files: {
+          'conv-1': {
+            m: stat.mtimeMs,
+            s: stat.size,
+            b: stat.size,
+            r: [
+              [Date.parse('2026-12-20T09:05:00Z'), 0, 1_000_000, 500_000, 100_000],
+              [Date.parse('2026-12-20T10:00:00Z'), 1, 100_000, 0, 20_000],
+              [Date.parse('2026-12-15T12:00:00Z'), 2, 500_000, 200_000, 50_000],
+            ],
+          },
+        },
+      });
+      const s1 = scanUsageData(dataDir, { antigravityDir: agDir });
+      assert.equal(s1.scan.cacheHits, 1);
+      assert.equal(s1.scan.totalEvents, 3);
+      const reloaded = loadCacheStore(dataDir);
+      const expectedKey = `${path.resolve(agDir)}::conv-1`;
+      assert.ok(reloaded.files[expectedKey], 'migrated bare key must persist under new key');
+      assert.equal(Object.keys(reloaded.files).length, 1);
+    }
+
+    // 4) C2: concurrent forceRescan:false + forceRescan:true + commitCacheDelta model remapping
+    {
+      const { agDir, dataDir, logPath, lines } = writeSyntheticFixture(path.join(tmp, 'c2'));
+      fs.writeFileSync(logPath, `${lines.slice(0, 4).join('\n')}\n`, 'utf8');
+      const [r1, r2] = await Promise.all([
+        scanUsageDataAsync(dataDir, { antigravityDir: agDir, forceRescan: false }),
+        scanUsageDataAsync(dataDir, { antigravityDir: agDir, forceRescan: true }),
+      ]);
+      assert.equal(r1.scan.totalEvents, 3);
+      assert.equal(r2.scan.totalEvents, 3);
+
+      // Simulate another writer having inverted model indices in SQLite
+      const remapDir = path.join(tmp, 'c2-remap');
+      commitCacheDelta(remapDir, {
+        replaceAll: true,
+        models: ['carbon', 'neon'],
+        upserts: [['k1', { m: 1, s: 1, b: 1, c: false, r: [[1000, 0, 10, 0, 1]] }]],
+      });
+      const commitRes = commitCacheDelta(remapDir, {
+        replaceAll: false,
+        models: ['neon', 'carbon', 'helium'],
+        upserts: [['k2', { m: 2, s: 2, b: 2, c: false, r: [[2000, 0, 20, 0, 2], [3000, 2, 30, 0, 3]] }]],
+      });
+      assert.equal(commitRes.remapped, true);
+      const loaded = loadCacheStore(remapDir);
+      assert.equal(loaded.models[loaded.files.k2.r[0][1]], 'neon');
+      assert.equal(loaded.models[loaded.files.k2.r[1][1]], 'helium');
+    }
+
+    // 5) H4: symlinked / junctioned duplicate directories (and Windows case diffs) deduplicate
+    {
+      const realDir = path.join(tmp, 'h4-real');
+      const linkDir = path.join(tmp, 'h4-link');
+      fs.mkdirSync(realDir, { recursive: true });
+      fs.symlinkSync(realDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+      assert.equal(getAntigravityDataDirs({ antigravityDirs: [realDir, linkDir] }).length, 1);
+      if (process.platform === 'win32') {
+        assert.equal(
+          getAntigravityDataDirs({ antigravityDirs: [realDir, realDir.toUpperCase()] }).length,
+          1
+        );
+      }
+    }
+
+    // 6) M1 + M2: corrupt usage-cache.db recovers cleanly; sparse models table loads densely
+    {
+      const { agDir, dataDir, logPath, lines } = writeSyntheticFixture(path.join(tmp, 'm1'));
+      fs.writeFileSync(logPath, `${lines.slice(0, 4).join('\n')}\n`, 'utf8');
+      fs.mkdirSync(dataDir, { recursive: true });
+      fs.writeFileSync(path.join(dataDir, 'usage-cache.db'), 'not a sqlite database', 'utf8');
+      const recovered = scanUsageData(dataDir, { antigravityDir: agDir });
+      assert.equal(recovered.scan.totalEvents, 3);
+      assert.equal(loadCacheStore(dataDir).files[`${path.resolve(agDir)}::conv-1`].r.length, 3);
+
+      const sparseDir = path.join(tmp, 'm2');
+      fs.mkdirSync(sparseDir, { recursive: true });
+      const sdb = new DatabaseSync(path.join(sparseDir, 'usage-cache.db'));
+      sdb.exec('CREATE TABLE cache_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE models (idx INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE); CREATE TABLE transcript_files (file_key TEXT PRIMARY KEY, mtime_ms REAL NOT NULL, size INTEGER NOT NULL, parsed_bytes INTEGER NOT NULL, compacted INTEGER NOT NULL DEFAULT 0, records_json TEXT NOT NULL);');
+      sdb.prepare('INSERT INTO models (idx, name) VALUES (?, ?)').run(0, 'neon');
+      sdb.prepare('INSERT INTO models (idx, name) VALUES (?, ?)').run(2, 'carbon');
+      sdb.close();
+      const loadedSparse = loadCacheStore(sparseDir);
+      assert.deepEqual(loadedSparse.models, ['neon', 'legacy', 'carbon']);
+    }
+
+    // 7) M3: formatModelLabel does not corrupt YYYY-MM-DD / MM-DD dates
+    assert.equal(formatModelLabel('o3-mini-2025-01-31'), 'O3 Mini 2025 01 31');
+    assert.equal(formatModelLabel('gemini-2-5-pro-exp-03-25'), 'Gemini 2.5 Pro Exp 03 25');
+    assert.equal(formatModelLabel('claude-sonnet-5-5-high'), 'Claude Sonnet 5.5 High');
+
+    // 8) L1: cold-mtime file containing a hot event must NOT be flagged compacted=1
+    {
+      const { agDir, dataDir, logPath } = writeSyntheticFixture(path.join(tmp, 'l1'));
+      const hotLine = JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-20T09:00:00Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 1000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+      });
+      fs.writeFileSync(logPath, `${hotLine}\n`, 'utf8');
+      const oldTime = new Date('2026-12-01T00:00:00Z');
+      fs.utimesSync(logPath, oldTime, oldTime);
+      scanUsageData(dataDir, { antigravityDir: agDir, coldCutoffMs: Date.parse('2026-12-13T00:00:00Z') });
+      const loaded = loadCacheStore(dataDir);
+      assert.equal(loaded.files[`${path.resolve(agDir)}::conv-1`].c, false);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
