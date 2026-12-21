@@ -1,0 +1,318 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import vm from 'node:vm';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { scanUsageData } from '../server/parser.mjs';
+import {
+  PLAN_PRESETS,
+  applyCalibration,
+  buildDashboardPayload,
+  buildDayDetail,
+  computeCalibrationMetrics,
+  formatModelLabel,
+  getLocalParts,
+} from '../server/quota.mjs';
+import { normalizeSettings } from '../server/store.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+function writeSyntheticFixture(rootDir) {
+  const agDir = path.join(rootDir, 'ag');
+  const dataDir = path.join(rootDir, 'data');
+  const logDir = path.join(agDir, 'brain', 'conv-1', '.system_generated', 'logs');
+  fs.mkdirSync(logDir, { recursive: true });
+  const logPath = path.join(logDir, 'transcript.jsonl');
+
+  const lines = [
+    JSON.stringify({
+      step_index: 0,
+      type: 'USER_INPUT',
+      created_at: '2026-12-20T09:00:00Z',
+      content: 'hello',
+    }),
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-20T09:05:00Z',
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 1_000_000,
+      cache_read_tokens: 500_000,
+      output_tokens: 100_000,
+    }),
+    JSON.stringify({
+      step_index: 2,
+      type: 'CHECKPOINT',
+      created_at: '2026-12-20T10:00:00Z',
+      input_tokens: 100_000,
+      cache_read_tokens: 0,
+      output_tokens: 20_000,
+    }),
+    JSON.stringify({
+      step_index: 3,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-15T12:00:00Z',
+      input_tokens: 500_000,
+      cache_read_tokens: 200_000,
+      output_tokens: 50_000,
+    }),
+    '{not valid json line',
+  ];
+
+  const partial = JSON.stringify({
+    step_index: 4,
+    type: 'PLANNER_RESPONSE',
+    created_at: '2026-12-20T11:00:00Z',
+    model: 'gemini-4-carbon-high',
+    input_tokens: 200_000,
+    cache_read_tokens: 100_000,
+    output_tokens: 50_000,
+  });
+
+  return { agDir, dataDir, logPath, lines, partial };
+}
+
+test('parser supports header fast-scan, partial EOF lines, delta tailing, cache hits, and truncation', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uh-test-parser-'));
+  try {
+    const { agDir, dataDir, logPath, lines, partial } = writeSyntheticFixture(tmp);
+    const splitAt = Math.floor(partial.length / 2);
+
+    fs.writeFileSync(logPath, `${lines.join('\n')}\n${partial.slice(0, splitAt)}`, 'utf8');
+    const s1 = scanUsageData(dataDir, { antigravityDir: agDir });
+    assert.equal(s1.scan.filesScanned, 1);
+    assert.equal(s1.scan.totalEvents, 3);
+    assert.equal(s1.scan.cacheMisses, 1);
+
+    // Unchanged scan hits cache
+    const sHit = scanUsageData(dataDir, { antigravityDir: agDir });
+    assert.equal(sHit.scan.cacheHits, 1);
+    assert.equal(sHit.scan.cacheMisses, 0);
+
+    // Complete partial EOF line and append another record
+    const extra = JSON.stringify({
+      step_index: 5,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-20T11:30:00Z',
+      model: 'gemini-helium-high',
+      input_tokens: 400_000,
+      cache_read_tokens: 0,
+      output_tokens: 100_000,
+    });
+    fs.appendFileSync(logPath, `${partial.slice(splitAt)}\n${extra}\n`, 'utf8');
+    const s2 = scanUsageData(dataDir, { antigravityDir: agDir });
+    assert.equal(s2.scan.totalEvents, 5);
+
+    const payload = buildDashboardPayload(s2, normalizeSettings({ timezone: 'Asia/Shanghai' }), {
+      nowMs: Date.parse('2026-12-20T12:00:00Z'),
+    });
+    assert.equal(payload.totals.steps, 5);
+    assert.equal(payload.totals.inputTokens, 2_200_000);
+    assert.equal(payload.totals.outputTokens, 320_000);
+
+    // Truncate & rewrite smaller file
+    fs.writeFileSync(logPath, `${lines[1]}\n`, 'utf8');
+    const s3 = scanUsageData(dataDir, { antigravityDir: agDir });
+    assert.equal(s3.scan.totalEvents, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('quota presets, aliases, timezone/DST bucketing, day detail, and calibration guards', () => {
+  assert.deepEqual(PLAN_PRESETS.free, { fiveHourLimitQu: 5, weeklyLimitQu: 20 });
+  assert.deepEqual(PLAN_PRESETS.pro, { fiveHourLimitQu: 25, weeklyLimitQu: 100 });
+  assert.deepEqual(PLAN_PRESETS.ultra5x, { fiveHourLimitQu: 125, weeklyLimitQu: 500 });
+  assert.deepEqual(PLAN_PRESETS.ultra20x, { fiveHourLimitQu: 500, weeklyLimitQu: 2000 });
+
+  assert.equal(normalizeSettings({ planPreset: 'ultra' }).planPreset, 'ultra5x');
+  assert.equal(normalizeSettings({ planPreset: 'ultra20x' }).planPreset, 'ultra20x');
+  assert.equal(formatModelLabel('legacy'), 'Legacy (旧版)');
+
+  const sh0 = getLocalParts(Date.parse('2026-12-20T16:00:00Z'), 'Asia/Shanghai');
+  assert.equal(sh0.date, '2026-12-21');
+  assert.equal(sh0.hour, 0);
+
+  const nyEst = getLocalParts(Date.parse('2026-03-08T06:30:00Z'), 'America/New_York');
+  assert.equal(nyEst.date, '2026-03-08');
+  assert.equal(nyEst.hour, 1);
+  const nyEdt = getLocalParts(Date.parse('2026-03-08T07:30:00Z'), 'America/New_York');
+  assert.equal(nyEdt.date, '2026-03-08');
+  assert.equal(nyEdt.hour, 3);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uh-test-quota-'));
+  try {
+    const { agDir, dataDir, logPath, lines } = writeSyntheticFixture(tmp);
+    fs.writeFileSync(logPath, `${lines.slice(0, 4).join('\n')}\n`, 'utf8');
+    const parsed = scanUsageData(dataDir, { antigravityDir: agDir });
+    const settings = normalizeSettings({ timezone: 'Asia/Shanghai' });
+    const nowMs = Date.parse('2026-12-20T12:00:00Z');
+
+    const dash = buildDashboardPayload(parsed, settings, { nowMs });
+    const metrics = computeCalibrationMetrics(parsed, settings, nowMs, false);
+    assert.equal(metrics.fiveHourUsedQu, dash.fiveHour.usedQu);
+    assert.equal(metrics.weeklyUsedQu, dash.weekly.usedQu);
+    assert.equal(dash.fiveHour.buckets.length, 30);
+    assert.equal(dash.weekly.dailySeries.length, 7);
+
+    const detail = buildDayDetail(parsed, settings, { date: '2026-12-15', timezone: 'Asia/Shanghai' });
+    const hmDay = dash.heatmap.days.find((d) => d.date === '2026-12-15');
+    assert.ok(hmDay);
+    assert.equal(detail.hours.length, 24);
+    assert.equal(detail.totals.peakFiveHourPct, hmDay.peakFiveHourPct);
+    assert.equal(detail.totals.qu, hmDay.qu);
+
+    // Calibration math & preset alias
+    const ultra20 = applyCalibration(settings, { planPreset: 'ultra20x' }, 5, 20, 10, 40);
+    assert.equal(ultra20.settings.planPreset, 'ultra20x');
+    assert.equal(ultra20.settings.fiveHourLimitQu, 500);
+    assert.equal(ultra20.settings.weeklyLimitQu, 2000);
+
+    const cal = applyCalibration(settings, { observedFiveHourRemainingPct: 75, observedWeeklyRemainingPct: 60 }, 5, 20, 10, 40);
+    assert.equal(cal.settings.planPreset, 'custom');
+    assert.equal(cal.settings.fiveHourLimitQu, 20);
+    assert.equal(cal.settings.weeklyLimitQu, 50);
+
+    const low = applyCalibration(settings, { observedFiveHourRemainingPct: 99.9 }, 0.01, 0.01, 1, 1);
+    assert.equal(low.warnings.length, 1);
+    assert.equal(low.settings.fiveHourLimitQu, settings.fiveHourLimitQu);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('built UI bundle is self-contained and syntactically valid', () => {
+  const htmlPath = path.join(ROOT, 'ui', 'dist', 'app.html');
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  const bytes = Buffer.byteLength(html, 'utf8');
+  assert.ok(bytes > 10_000 && bytes < 10 * 1024 * 1024, `unexpected HTML size: ${bytes}`);
+  assert.ok(html.includes('ultra20x'));
+  assert.ok(html.includes('Google AI Ultra (20x)'));
+  assert.ok(!/<script\s[^>]*src=/i.test(html), 'external script src found');
+  assert.ok(!/<link\s[^>]*rel=["']stylesheet["']/i.test(html), 'external stylesheet found');
+  assert.ok(!/\b(localStorage|sessionStorage|indexedDB)\b/.test(html), 'forbidden browser storage usage found');
+  assert.ok(!/\bfetch\s*\(/.test(html), 'forbidden fetch() call found');
+
+  const match = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(match, 'inline script block not found');
+  new vm.Script(match[1]);
+});
+
+test('MCP server exposes verbatim _meta, UI resource, and handles tools over stdio', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uh-test-mcp-'));
+  try {
+    const { agDir, dataDir, logPath, lines } = writeSyntheticFixture(tmp);
+    fs.writeFileSync(logPath, `${lines.slice(0, 4).join('\n')}\n`, 'utf8');
+
+    const child = spawn(
+      process.execPath,
+      [path.join(ROOT, 'server', 'server.mjs'), `--data-dir=${dataDir}`],
+      {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, ANTIGRAVITY_DATA_DIR: agDir },
+      }
+    );
+
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8'); });
+    child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+
+    const send = (msg) => child.stdin.write(`${JSON.stringify(msg)}\n`);
+    send({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1.0.0' } },
+    });
+    send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+    send({ jsonrpc: '2.0', id: 3, method: 'resources/list', params: {} });
+    send({ jsonrpc: '2.0', id: 4, method: 'resources/read', params: { uri: 'ui://usage-heatmap/app.html' } });
+    send({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'open_usage_heatmap', arguments: {} } });
+    send({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'app_get_day_detail', arguments: { date: '2026-12-15' } } });
+    send({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'calibrate_quota', arguments: { planPreset: 'ultra20x' } } });
+
+    const responses = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for MCP responses')), 10_000);
+      const poll = () => {
+        const byId = new Map();
+        for (const line of stdout.split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          const obj = JSON.parse(line);
+          if (obj.id) byId.set(obj.id, obj);
+        }
+        if ([1, 2, 3, 4, 5, 6, 7].every((id) => byId.has(id))) {
+          clearTimeout(timer);
+          resolve(byId);
+          return;
+        }
+        setTimeout(poll, 25);
+      };
+      poll();
+    });
+
+    child.stdin.end();
+    await new Promise((resolve) => child.on('exit', resolve));
+
+    const realStderr = stderr
+      .split(/\r?\n/)
+      .filter((l) => l.trim() && !l.includes('ExperimentalWarning'))
+      .join('\n');
+    assert.equal(realStderr, '', `unexpected stderr: ${realStderr}`);
+
+    const tools = responses.get(2).result.tools;
+    assert.equal(tools.length, 6);
+    const openTool = tools.find((t) => t.name === 'open_usage_heatmap');
+    assert.equal(openTool._meta.ui.resourceUri, 'ui://usage-heatmap/app.html');
+    const entrypoints = openTool._meta['com.google.antigravity/ui'].entrypoints.map((e) => e.type);
+    assert.deepEqual(entrypoints, ['aux_pane', 'global']);
+
+    for (const appOnlyName of ['app_refresh_usage', 'app_get_day_detail', 'app_save_settings']) {
+      const t = tools.find((x) => x.name === appOnlyName);
+      assert.deepEqual(t._meta.ui.visibility, ['app']);
+    }
+
+    const resRead = responses.get(4).result.contents[0];
+    assert.equal(resRead.mimeType, 'text/html;profile=mcp-app');
+    assert.ok(resRead.text.includes('ultra20x'));
+
+    assert.equal(responses.get(5).result.structuredContent.totals.steps, 3);
+    assert.equal(responses.get(6).result.structuredContent.hours.length, 24);
+    assert.equal(responses.get(7).result.structuredContent.dashboard.settings.planPreset, 'ultra20x');
+    assert.equal(responses.get(7).result.structuredContent.dashboard.settings.weeklyLimitQu, 2000);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('plugin manifest, mcp_config, and SVG logo are valid', () => {
+  const allowedFields = new Set([
+    'name',
+    'displayName',
+    'description',
+    'version',
+    'author',
+    'homepage',
+    'repository',
+    'logo',
+    'suggestedPrompts',
+    'disabled',
+  ]);
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'plugin.json'), 'utf8'));
+  for (const key of Object.keys(manifest)) {
+    assert.ok(allowedFields.has(key), `unexpected plugin.json field: ${key}`);
+  }
+  assert.equal(manifest.name, 'usage-heatmap');
+  assert.ok(fs.existsSync(path.join(ROOT, manifest.logo)));
+
+  const mcpCfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'mcp_config.json'), 'utf8'));
+  assert.ok(mcpCfg.mcpServers['usage-heatmap']);
+
+  const svg = fs.readFileSync(path.join(ROOT, 'assets', 'logo.svg'), 'utf8');
+  assert.ok(svg.includes('<svg'));
+  assert.ok(svg.includes('viewBox="0 0 128 128"'));
+});

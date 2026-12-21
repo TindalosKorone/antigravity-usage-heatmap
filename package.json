@@ -1,0 +1,28 @@
+{
+  "name": "usage-heatmap",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "BSD-3-Clause",
+  "description": "Local Antigravity usage log analyzer and MCP App heatmap dashboard",
+  "homepage": "https://github.com/TindalosKorone/antigravity-usage-heatmap",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TindalosKorone/antigravity-usage-heatmap.git"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "main": "server/server.mjs",
+  "scripts": {
+    "start": "node server/server.mjs",
+    "build": "npm --prefix ui run build",
+    "test": "node --test test/usage-heatmap.test.mjs",
+    "check:privacy": "node test/privacy-check.mjs",
+    "ci": "npm run build && npm test && npm run check:privacy"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.24.0"
+  }
+}

@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Antigravity 用量热力图</title>
+  <style>/*__INLINE_CSS__*/</style>
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Loading / Empty / Error banners -->
+    <div id="status-banner" class="status-banner hidden" role="status"></div>
+
+    <!-- Header -->
+    <header class="app-header">
+      <div class="header-title-row">
+        <div class="brand-group">
+          <div class="brand-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20">
+              <circle cx="12" cy="12" r="9.5" fill="none" stroke="currentColor" stroke-opacity="0.25" stroke-width="2" />
+              <circle cx="12" cy="12" r="9.5" fill="none" stroke="#2ea043" stroke-width="2" stroke-linecap="round"
+                stroke-dasharray="43 60" transform="rotate(-90 12 12)" />
+              <rect x="7" y="7" width="2.8" height="2.8" rx="0.7" fill="#56d364" />
+              <rect x="10.6" y="7" width="2.8" height="2.8" rx="0.7" fill="#2ea043" />
+              <rect x="14.2" y="7" width="2.8" height="2.8" rx="0.7" fill="currentColor" fill-opacity="0.22" />
+              <rect x="7" y="10.6" width="2.8" height="2.8" rx="0.7" fill="#2ea043" />
+              <rect x="10.6" y="10.6" width="2.8" height="2.8" rx="0.7" fill="#1a7f37" />
+              <rect x="14.2" y="10.6" width="2.8" height="2.8" rx="0.7" fill="#56d364" />
+              <rect x="7" y="14.2" width="2.8" height="2.8" rx="0.7" fill="currentColor" fill-opacity="0.22" />
+              <rect x="10.6" y="14.2" width="2.8" height="2.8" rx="0.7" fill="#56d364" />
+              <rect x="14.2" y="14.2" width="2.8" height="2.8" rx="0.7" fill="#f59e0b" />
+            </svg>
+          </div>
+          <div class="title-block">
+            <h1 class="app-title">Antigravity 用量热力图</h1>
+            <div class="subtitle-row">
+              <span id="plan-badge" class="badge badge-neutral">Pro 预设</span>
+              <span id="scan-meta" class="meta-text">正在读取本地日志...</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="header-controls">
+        <div class="segmented-control" role="tablist" aria-label="额度基准切换">
+          <button type="button" class="seg-btn active" data-basis="weeklyPct" role="tab" aria-selected="true">周额度 %</button>
+          <button type="button" class="seg-btn" data-basis="fiveHourPct" role="tab" aria-selected="false">5小时额度 %</button>
+        </div>
+
+        <select id="model-filter" class="select-input" aria-label="模型筛选">
+          <option value="all">全部模型</option>
+        </select>
+
+        <div class="action-buttons">
+          <button type="button" id="btn-refresh" class="btn btn-secondary" title="重新读取用量">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true">
+              <path d="M8 2a6 6 0 0 1 5.657 4H11.5a.75.75 0 0 0 0 1.5h3.25a.75.75 0 0 0 .75-.75V3.5a.75.75 0 0 0-1.5 0v1.18A7.5 7.5 0 0 0 .5 8a.75.75 0 0 0 1.5 0A6 6 0 0 1 8 2Zm6.75 5.25a.75.75 0 0 0-.75.75 6 6 0 0 1-11.657 2H4.5a.75.75 0 0 0 0-1.5H1.25a.75.75 0 0 0-.75.75v3.25a.75.75 0 0 0 1.5 0v-1.18A7.5 7.5 0 0 0 15.5 8a.75.75 0 0 0-.75-.75Z"/>
+            </svg>
+            <span>刷新</span>
+          </button>
+          <button type="button" id="btn-calibrate" class="btn btn-primary">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true">
+              <path d="M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Zm7-3.25v2.992l2.028.812a.75.75 0 0 1-.557 1.392l-2.5-1A.75.75 0 0 1 7 8.25v-3.5a.75.75 0 0 1 1.5 0Z"/>
+            </svg>
+            <span>额度校准</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Dashboard Content -->
+    <main id="dashboard" class="dashboard-content">
+      <!-- Hero Quota Cards -->
+      <section class="hero-grid" aria-label="额度概览">
+        <!-- 5-Hour Rolling Quota -->
+        <article id="card-five-hour" class="card hero-card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">5小时滚动额度</h2>
+              <span id="fh-window-label" class="card-sub">滚动窗口 · 10分钟粒度</span>
+            </div>
+            <span id="fh-cal-badge" class="badge badge-subtle">估算</span>
+          </div>
+
+          <div class="quota-hero-row">
+            <div class="quota-main-num">
+              <span id="fh-used-pct" class="big-pct">--%</span>
+              <span class="pct-label">已用</span>
+            </div>
+            <div class="quota-rem-block">
+              <span class="rem-value" id="fh-rem-pct">剩余 --%</span>
+              <span class="qu-ratio" id="fh-qu-ratio">-- / -- QU</span>
+            </div>
+          </div>
+
+          <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="fh-progress-track">
+            <div id="fh-progress-bar" class="progress-fill level-ok" style="width: 0%"></div>
+          </div>
+
+          <div class="quota-meta-grid">
+            <div class="mini-stat">
+              <span class="mini-label">Token 分布</span>
+              <span id="fh-tokens" class="mini-value tabular">输入 -- · 缓存 -- · 输出 --</span>
+            </div>
+            <div class="mini-stat">
+              <span class="mini-label">下次恢复</span>
+              <span id="fh-recovery" class="mini-value tabular">--</span>
+            </div>
+          </div>
+
+          <div class="sparkline-section">
+            <div class="sparkline-head">
+              <span>5小时脉冲分布（30 × 10min）</span>
+              <span id="fh-peak-label" class="tabular">峰值 --</span>
+            </div>
+            <div id="fh-sparkline" class="sparkline-bars" aria-label="5小时脉冲柱状图"></div>
+          </div>
+        </article>
+
+        <!-- Weekly Subscription Quota -->
+        <article id="card-weekly" class="card hero-card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">周订阅额度</h2>
+              <span id="wk-mode-label" class="card-sub">滚动 7 天</span>
+            </div>
+            <span id="wk-cal-badge" class="badge badge-subtle">估算</span>
+          </div>
+
+          <div class="quota-hero-row">
+            <div class="quota-main-num">
+              <span id="wk-used-pct" class="big-pct">--%</span>
+              <span class="pct-label">已用</span>
+            </div>
+            <div class="quota-rem-block">
+              <span class="rem-value" id="wk-rem-pct">剩余 --%</span>
+              <span class="qu-ratio" id="wk-qu-ratio">-- / -- QU</span>
+            </div>
+          </div>
+
+          <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="wk-progress-track">
+            <div id="wk-progress-bar" class="progress-fill level-ok" style="width: 0%"></div>
+          </div>
+
+          <div class="quota-meta-grid">
+            <div class="mini-stat">
+              <span class="mini-label">日均消耗 / 7日预测</span>
+              <span id="wk-burn-rate" class="mini-value tabular">-- / --</span>
+            </div>
+            <div class="mini-stat">
+              <span class="mini-label">重置 / 滚出</span>
+              <span id="wk-reset" class="mini-value tabular">--</span>
+            </div>
+          </div>
+
+          <div class="sparkline-section">
+            <div class="sparkline-head">
+              <span>近 7 天每日消耗</span>
+              <span id="wk-peak-label" class="tabular">峰值 --</span>
+            </div>
+            <div id="wk-daily-bars" class="weekly-bars" aria-label="近7天每日柱状图"></div>
+          </div>
+        </article>
+      </section>
+
+      <!-- KPI Strip -->
+      <section class="kpi-strip" aria-label="关键指标">
+        <div class="card kpi-card">
+          <div class="kpi-label">今日消耗</div>
+          <div id="kpi-today-main" class="kpi-value tabular">--%</div>
+          <div id="kpi-today-sub" class="kpi-sub tabular">周额度 -- · 5h --</div>
+        </div>
+        <div class="card kpi-card">
+          <div class="kpi-label">活跃 / 连续天数</div>
+          <div id="kpi-days-main" class="kpi-value tabular">-- 天</div>
+          <div id="kpi-days-sub" class="kpi-sub tabular">当前连击 -- · 最长 --</div>
+        </div>
+        <div class="card kpi-card">
+          <div class="kpi-label">Cache 命中率</div>
+          <div id="kpi-cache-main" class="kpi-value tabular">--%</div>
+          <div id="kpi-cache-sub" class="kpi-sub tabular">缓存读取 / 输入总计</div>
+        </div>
+        <div class="card kpi-card">
+          <div class="kpi-label">累计步数 & Tokens</div>
+          <div id="kpi-total-main" class="kpi-value tabular">--</div>
+          <div id="kpi-total-sub" class="kpi-sub tabular">-- 步 · -- QU</div>
+        </div>
+      </section>
+
+      <!-- GitHub Activity Heatmap -->
+      <section class="card heatmap-card" aria-label="用量热力图">
+        <div class="heatmap-header">
+          <div class="heatmap-title-group">
+            <h2 class="card-title">活动热力图</h2>
+            <span id="heatmap-summary" class="card-sub tabular">--</span>
+          </div>
+
+          <div class="heatmap-controls">
+            <select id="hm-metric" class="select-input select-sm" aria-label="热力图指标">
+              <option value="weeklyPct">周额度 %</option>
+              <option value="fiveHourPct">5h 额度 %</option>
+              <option value="qu">加权 QU</option>
+              <option value="tokens">总 Tokens</option>
+              <option value="steps">调用步数</option>
+            </select>
+
+            <div class="segmented-control segmented-sm" aria-label="时间范围">
+              <button type="button" class="seg-btn active" data-range="365">近一年</button>
+              <button type="button" class="seg-btn" data-range="90">近90天</button>
+            </div>
+
+            <div class="segmented-control segmented-sm" aria-label="配色主题">
+              <button type="button" class="seg-btn active" data-palette="green">GitHub 绿</button>
+              <button type="button" class="seg-btn" data-palette="heat">额度热度</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="heatmap-scroll" class="heatmap-scroll" tabindex="0">
+          <div id="heatmap-container" class="heatmap-container"></div>
+        </div>
+
+        <div class="heatmap-footer">
+          <span class="heatmap-hint">点击任意日期格子查看 24 小时明细与高耗对话</span>
+          <div class="heatmap-legend" aria-label="图例">
+            <span class="legend-text">少</span>
+            <span class="legend-swatch" data-level="0"></span>
+            <span class="legend-swatch" data-level="1"></span>
+            <span class="legend-swatch" data-level="2"></span>
+            <span class="legend-swatch" data-level="3"></span>
+            <span class="legend-swatch" data-level="4"></span>
+            <span class="legend-text">多</span>
+            <span id="legend-thresholds" class="legend-thresholds tabular"></span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Day Inspector (expanded when clicking a heatmap day) -->
+      <section id="day-inspector" class="card inspector-card hidden" aria-label="单日明细">
+        <div class="card-head">
+          <div>
+            <h2 id="inspector-title" class="card-title">单日明细</h2>
+            <span id="inspector-sub" class="card-sub tabular">--</span>
+          </div>
+          <button type="button" id="btn-close-inspector" class="btn-icon" aria-label="关闭单日明细" title="关闭">✕</button>
+        </div>
+
+        <div id="inspector-body" class="inspector-body">
+          <div class="inspector-stats" id="inspector-stats"></div>
+
+          <div class="inspector-chart-block">
+            <div class="sparkline-head">
+              <span>24 小时本地时间分布</span>
+              <span id="inspector-tz" class="tabular"></span>
+            </div>
+            <div id="inspector-hours" class="hourly-bars"></div>
+          </div>
+
+          <div class="inspector-cols">
+            <div>
+              <h3 class="sub-heading">当日模型分布</h3>
+              <div id="inspector-models" class="compact-list"></div>
+            </div>
+            <div>
+              <h3 class="sub-heading">当日高消耗对话</h3>
+              <div id="inspector-convos" class="compact-list"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Bottom Analytics Row -->
+      <section class="bottom-grid" aria-label="深度分析">
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">模型额度分布</h2>
+              <span id="models-sub" class="card-sub">按加权 QU 占比排序</span>
+            </div>
+          </div>
+          <div id="models-list" class="models-list"></div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">高消耗对话排行</h2>
+              <span id="convos-sub" class="card-sub">含子任务聚合统计</span>
+            </div>
+            <div class="segmented-control segmented-sm" aria-label="对话时间范围">
+              <button type="button" class="seg-btn active" data-convo-range="last7d">近 7 天</button>
+              <button type="button" class="seg-btn" data-convo-range="allTime">全部</button>
+            </div>
+          </div>
+          <div id="convos-list" class="convos-list"></div>
+        </article>
+      </section>
+    </main>
+
+    <!-- Initial Loading Overlay -->
+    <div id="loading-overlay" class="loading-overlay">
+      <div class="spinner" aria-hidden="true"></div>
+      <div id="loading-text" class="loading-text">正在扫描本地 Antigravity 日志...</div>
+    </div>
+
+    <!-- Floating Heatmap Tooltip -->
+    <div id="tooltip" class="tooltip hidden" role="tooltip"></div>
+
+    <!-- Calibration & Settings Modal -->
+    <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-panel">
+        <div class="modal-head">
+          <div>
+            <h2 id="modal-title" class="card-title">额度校准与设置</h2>
+            <p class="card-sub">对照 <strong>设置 &gt; Models &amp; Usage</strong> 中的剩余百分比即可一键反推实际额度上限</p>
+          </div>
+          <button type="button" id="btn-close-modal" class="btn-icon" aria-label="关闭弹窗">✕</button>
+        </div>
+
+        <form id="settings-form" class="modal-body">
+          <div id="modal-feedback" class="modal-feedback hidden"></div>
+
+          <div class="form-group">
+            <label for="cfg-preset" class="form-label">订阅套餐预设</label>
+            <select id="cfg-preset" class="select-input full-width">
+              <option value="free">Free / AI Plus</option>
+              <option value="pro">Google AI Pro (1x)</option>
+              <option value="ultra5x">Google AI Ultra (5x)</option>
+              <option value="ultra20x">Google AI Ultra (20x)</option>
+              <option value="auto">按历史峰值自适应</option>
+              <option value="custom">自定义上限</option>
+            </select>
+          </div>
+
+          <div class="form-section">
+            <div class="form-section-title">一键剩余额度校准（推荐）</div>
+            <div class="form-row-2">
+              <div class="form-group">
+                <label for="cfg-obs-fh" class="form-label">5小时剩余 %</label>
+                <input id="cfg-obs-fh" type="number" min="0" max="100" step="0.1" class="text-input" placeholder="例如 72" />
+              </div>
+              <div class="form-group">
+                <label for="cfg-obs-wk" class="form-label">周额度剩余 %</label>
+                <input id="cfg-obs-wk" type="number" min="0" max="100" step="0.1" class="text-input" placeholder="例如 64" />
+              </div>
+            </div>
+            <p class="form-hint">留空则不改变对应窗口校准值；若当前窗口用量过低，后端会给出提示以防反推误差。</p>
+          </div>
+
+          <div class="form-section">
+            <div class="form-section-title">手动上限与周窗口</div>
+            <div class="form-row-2">
+              <div class="form-group">
+                <label for="cfg-limit-fh" class="form-label">5小时 QU 上限</label>
+                <input id="cfg-limit-fh" type="number" min="0.1" step="0.1" class="text-input" />
+              </div>
+              <div class="form-group">
+                <label for="cfg-limit-wk" class="form-label">周额度 QU 上限</label>
+                <input id="cfg-limit-wk" type="number" min="0.1" step="0.1" class="text-input" />
+              </div>
+            </div>
+
+            <div class="form-row-3">
+              <div class="form-group">
+                <label for="cfg-wk-mode" class="form-label">周窗口模式</label>
+                <select id="cfg-wk-mode" class="select-input full-width">
+                  <option value="rolling7d">滚动 7 天</option>
+                  <option value="fixedWeekly">固定周重置</option>
+                </select>
+              </div>
+              <div class="form-group" id="group-reset-day">
+                <label for="cfg-reset-day" class="form-label">重置日</label>
+                <select id="cfg-reset-day" class="select-input full-width">
+                  <option value="0">周日</option>
+                  <option value="1">周一</option>
+                  <option value="2">周二</option>
+                  <option value="3">周三</option>
+                  <option value="4">周四</option>
+                  <option value="5">周五</option>
+                  <option value="6">周六</option>
+                </select>
+              </div>
+              <div class="form-group" id="group-reset-hour">
+                <label for="cfg-reset-hour" class="form-label">重置小时</label>
+                <input id="cfg-reset-hour" type="number" min="0" max="23" step="1" class="text-input" />
+              </div>
+            </div>
+          </div>
+
+          <div class="formula-note">
+            <strong>加权 QU 计算公式：</strong>
+            <code>QU = (输入 × 1 + 缓存读取 × 0.1 + 输出 × 6) ÷ 1,000,000 × 模型权重</code>
+            <span>（1 QU ≈ 100 万等效输入 Tokens）。模型权重反映不同模型对订阅额度的消耗差异；实际扣费以官方账单为准。</span>
+          </div>
+
+          <div class="modal-footer">
+            <button type="button" id="btn-force-rescan" class="btn btn-secondary">强制全量重扫日志</button>
+            <div class="modal-footer-right">
+              <button type="button" id="btn-cancel-modal" class="btn btn-ghost">取消</button>
+              <button type="submit" id="btn-save-settings" class="btn btn-primary">保存校准</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <script>/*__INLINE_JS__*/</script>
+</body>
+</html>

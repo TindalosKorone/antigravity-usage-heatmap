@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Antigravity Usage Heatmap">
+  <defs>
+    <linearGradient id="quotaArc" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#39d353" />
+      <stop offset="68%" stop-color="#2ea043" />
+      <stop offset="100%" stop-color="#f59e0b" />
+    </linearGradient>
+    <linearGradient id="cellGlow" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#39d353" />
+      <stop offset="100%" stop-color="#238636" />
+    </linearGradient>
+  </defs>
+
+  <!-- Subtle quota ring track (~10% outer margin preserved) -->
+  <circle cx="64" cy="64" r="49" fill="none" stroke="#8b949e" stroke-opacity="0.3" stroke-width="5.5" />
+
+  <!-- Quota progress arc (~72%) -->
+  <circle cx="64" cy="64" r="49" fill="none" stroke="url(#quotaArc)" stroke-width="5.5" stroke-linecap="round"
+    stroke-dasharray="222 308" transform="rotate(-90 64 64)" />
+
+  <!-- 4x4 GitHub-style activity heatmap grid (centered 60x60 inside ring) -->
+  <g stroke="#8b949e" stroke-opacity="0.18" stroke-width="0.75">
+    <!-- Row 1 -->
+    <rect x="34" y="34" width="12" height="12" rx="3" fill="#8b949e" fill-opacity="0.28" />
+    <rect x="50" y="34" width="12" height="12" rx="3" fill="#56d364" />
+    <rect x="66" y="34" width="12" height="12" rx="3" fill="#2ea043" />
+    <rect x="82" y="34" width="12" height="12" rx="3" fill="#8b949e" fill-opacity="0.28" />
+
+    <!-- Row 2 -->
+    <rect x="34" y="50" width="12" height="12" rx="3" fill="#56d364" />
+    <rect x="50" y="50" width="12" height="12" rx="3" fill="#1a7f37" />
+    <rect x="66" y="50" width="12" height="12" rx="3" fill="url(#cellGlow)" />
+    <rect x="82" y="50" width="12" height="12" rx="3" fill="#56d364" />
+
+    <!-- Row 3 -->
+    <rect x="34" y="66" width="12" height="12" rx="3" fill="#2ea043" />
+    <rect x="50" y="66" width="12" height="12" rx="3" fill="url(#cellGlow)" />
+    <rect x="66" y="66" width="12" height="12" rx="3" fill="#1a7f37" />
+    <rect x="82" y="66" width="12" height="12" rx="3" fill="#f59e0b" />
+
+    <!-- Row 4 -->
+    <rect x="34" y="82" width="12" height="12" rx="3" fill="#8b949e" fill-opacity="0.28" />
+    <rect x="50" y="82" width="12" height="12" rx="3" fill="#2ea043" />
+    <rect x="66" y="82" width="12" height="12" rx="3" fill="#56d364" />
+    <rect x="82" y="82" width="12" height="12" rx="3" fill="#2ea043" />
+  </g>
+</svg>

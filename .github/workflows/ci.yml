@@ -1,0 +1,39 @@
+name: Build CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            ui/package-lock.json
+      - name: Install backend dependencies
+        run: npm ci
+      - name: Install UI dependencies
+        run: npm --prefix ui ci
+      - name: Build single-file MCP App UI
+        run: npm run build
+      - name: Run unit, bundle, and MCP stdio tests
+        run: npm test
+      - name: Run privacy & desensitization audit
+        run: npm run check:privacy
+      - name: Upload built UI bundle
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: usage-heatmap-ui-dist
+          path: ui/dist/app.html

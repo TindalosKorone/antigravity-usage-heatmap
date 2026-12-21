@@ -1,0 +1,15 @@
+{
+  "name": "usage-heatmap",
+  "displayName": "Usage Heatmap",
+  "description": "Read local Antigravity usage logs to track 5-hour and weekly subscription quota percentages with an interactive GitHub-style activity heatmap.",
+  "version": "1.0.0",
+  "author": "TindalosKorone",
+  "homepage": "https://github.com/TindalosKorone/antigravity-usage-heatmap",
+  "repository": "https://github.com/TindalosKorone/antigravity-usage-heatmap",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 Antigravity 用量热力图，看看我的 5 小时和周订阅额度消耗",
+    "统计我最近 7 天各个模型的订阅额度占比和 Token 消耗",
+    "帮我校准本地用量插件的 5 小时和周额度上限"
+  ]
+}

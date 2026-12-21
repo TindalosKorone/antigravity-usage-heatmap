@@ -1,0 +1,11 @@
+node_modules/
+ui/node_modules/
+ui/dist/
+data/
+settings.json
+transcript-cache.json
+*.tmp
+.env
+.env.*
+.DS_Store
+Thumbs.db

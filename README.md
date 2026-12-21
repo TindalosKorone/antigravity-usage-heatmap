@@ -1,0 +1,56 @@
+# Antigravity Usage Heatmap
+
+[![Build CI](https://github.com/TindalosKorone/antigravity-usage-heatmap/actions/workflows/ci.yml/badge.svg)](https://github.com/TindalosKorone/antigravity-usage-heatmap/actions/workflows/ci.yml)
+[![License: BSD-3-Clause](https://img.shields.io/badge/License-BSD--3--Clause-blue.svg)](LICENSE)
+
+本地只读的 Antigravity MCP App 插件，读取本机用量日志并统计 5 小时滚动额度与周订阅额度百分比，提供类似 GitHub 的交互式活动热力图。
+
+A local, read-only Antigravity MCP App plugin that tracks 5-hour rolling and weekly subscription quota percentages with an interactive GitHub-style activity heatmap.
+
+## Features
+
+- **5h & Weekly Quota Tracking**：按加权配额单位（`QU`）估算 5 小时滚动窗口与周订阅消耗，支持套餐预设与一键校准。
+- **GitHub-style Heatmap**：按本地时区精确分桶，支持周额度 % / 5h 额度 % / QU / Tokens / 步数切换、近一年 / 近 90 天与单日 24 小时明细下钻。
+- **Fast Incremental Scanner**：字节级行头快筛 + 偏移量增量读取 + `v2` 模型字典缓存，只读访问 `conversation_summaries.db`。
+- **Local & Private**：纯 stdio MCP Server，无网络请求、无端口监听、不读写宿主全局配置。
+
+## Quick Install
+
+需要 `Node.js >= 22.5`（推荐 `Node.js 24`，使用内置 `node:sqlite`）。
+
+```bash
+# macOS / Linux
+git clone https://github.com/TindalosKorone/antigravity-usage-heatmap.git ~/.gemini/config/plugins/usage-heatmap
+cd ~/.gemini/config/plugins/usage-heatmap
+
+# Windows (PowerShell)
+# git clone https://github.com/TindalosKorone/antigravity-usage-heatmap.git "$env:USERPROFILE\.gemini\config\plugins\usage-heatmap"
+# cd "$env:USERPROFILE\.gemini\config\plugins\usage-heatmap"
+
+npm install
+npm --prefix ui install
+npm run build
+```
+
+完成后在 Antigravity 左侧边栏或辅助栏 `+` 菜单打开 **Usage Heatmap**（若暂未显示，刷新界面或重启客户端）。
+
+## Quota Formula & Calibration
+
+```text
+QU = (inputTokens × 1.0 + cacheReadTokens × 0.1 + outputTokens × 6.0) ÷ 1,000,000 × modelWeight
+```
+
+| Preset | 5h Limit | Weekly Limit |
+| --- | ---: | ---: |
+| `free` | 5 QU | 20 QU |
+| `pro` (1x) | 25 QU | 100 QU |
+| `ultra5x` (5x, alias `ultra`) | 125 QU | 500 QU |
+| `ultra20x` (20x) | 500 QU | 2000 QU |
+| `auto` | Peak 5h × 1.15 | Peak 7d × 1.15 |
+
+对照 Antigravity **Settings → Models & Usage** 中的剩余百分比，在面板右上角 **额度校准** 中填入即可反推真实额度上限（也支持直接调用 `calibrate_quota` 工具）。
+
+## Privacy & License
+
+- 所有日志仅在本地只读解析；运行时缓存与设置保存在 `${PLUGIN_DATA}`（未展开时回退至插件目录 `data/`），不包含任何个人数据。
+- Released under the [BSD-3-Clause License](LICENSE).
