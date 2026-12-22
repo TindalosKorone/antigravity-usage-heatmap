@@ -3,9 +3,9 @@
 [![Build CI](https://github.com/TindalosKorone/antigravity-usage-heatmap/actions/workflows/ci.yml/badge.svg)](https://github.com/TindalosKorone/antigravity-usage-heatmap/actions/workflows/ci.yml)
 [![License: BSD-3-Clause](https://img.shields.io/badge/License-BSD--3--Clause-blue.svg)](LICENSE)
 
-本地只读的 Antigravity MCP App 插件，读取本机用量日志并统计 5 小时滚动额度与周订阅额度百分比，提供类似 GitHub 的交互式活动热力图。
+零侵入、本地只读的 Antigravity MCP App 插件：仅通过官方 MCP 协议解析本机用量日志，统计 5 小时滚动额度与周订阅额度百分比并提供 GitHub 风格活动热力图。不接触账号凭据、不开启调试端口、不拦截网络流量、零外网请求，适合主力账号与企业/订阅账号长期安心使用。
 
-A local, read-only Antigravity MCP App plugin that tracks 5-hour rolling and weekly subscription quota percentages with an interactive GitHub-style activity heatmap.
+A zero-intrusion, read-only Antigravity MCP App plugin. It tracks 5-hour rolling and weekly subscription quota percentages with an interactive GitHub-style heatmap purely from local logs via the official MCP protocol — no OAuth/keychain access, no CDP injection, no proxy, and zero network requests.
 
 ![Antigravity Usage Heatmap](assets/screenshot.jpg)
 
@@ -15,7 +15,7 @@ A local, read-only Antigravity MCP App plugin that tracks 5-hour rolling and wee
 - **One-Click Model Reclassification & Directory Routing**：支持在模型列表一键调整归属池（含即时撤销）、目录级默认路由（如区分 `antigravity` 订阅与 `antigravity-cli` 自接 Key），以及快速场景预设（标准订阅 / Team & Enterprise / 纯 BYOK）。
 - **GitHub-style Heatmap**：按本地时区精确分桶，支持周额度 % / 5h 额度 % / QU / Tokens / 步数切换、近一年 / 近 90 天与单日 24 小时明细下钻。
 - **Fast Incremental Scanner**：`512 KiB` 分块流式扫描 + 字节偏移增量读取 + `node:sqlite` WAL 增量缓存（`usage-cache.db`，自动迁移旧版 `transcript-cache.json`）+ 8 天外冷数据 5 分钟桶降维，按需异步分片扫描不阻塞 MCP 握手，只读访问 `conversation_summaries.db`。
-- **Local & Private**：纯 stdio MCP Server，无网络请求、无端口监听、不读写宿主全局配置。
+- **Zero-Intrusion & Account-Safe（零侵入、无风控设计）**：纯官方 stdio MCP App，只读本机日志并由用户手动校准；不读取 OAuth 凭据或系统密钥链、不修改宿主文件/启动项、不开启 CDP 调试注入、不挂本地反代、无任何网络请求与后台轮询。
 
 ## Quick Install
 
@@ -63,5 +63,5 @@ QU = (inputTokens × 1.0 + cacheReadTokens × 0.1 + outputTokens × 6.0) ÷ 1,00
 
 ## Privacy & License
 
-- 所有日志仅在本地只读解析；运行时缓存与设置保存在 `${PLUGIN_DATA}`（未展开时回退至插件目录 `data/`），不包含任何个人数据。
+- **安全与隐私边界**：仅只读解析本机对话日志与只读查询本地会话标题，零外网请求、不接触凭据/令牌、不修改 Antigravity 宿主配置与启动参数；插件缓存与设置完全隔离保存在 `${PLUGIN_DATA}`（未展开时回退至插件目录 `data/`）。
 - Released under the [BSD-3-Clause License](LICENSE).
